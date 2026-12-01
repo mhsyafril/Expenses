@@ -1080,6 +1080,23 @@ function barsIO(keys,W,H){
 /* ===== views ===== */
 function toggleViewCcy(){ S.viewCcy=S.viewCcy==='IDR'?'JPY':'IDR';persist();render(); }
 
+/* ===== Home: kartu pengeluaran yang bisa digeser per bulan ===== */
+let HOME_M=null;
+const thisMonth=()=>{const d=new Date();return MK(d.getFullYear(),d.getMonth()+1);};
+function homeMonth(){ return HOME_M||thisMonth(); }
+function shiftHome(d){
+  const [y,m]=homeMonth().split("-").map(Number), dt=new Date(y,m-1+d,1), k=MK(dt.getFullYear(),dt.getMonth()+1);
+  if(k>thisMonth()) return;
+  const first=Object.keys(S.months).filter(x=>S.months[x].tx.length).sort()[0];
+  if(first && k<first){ toast("Tidak ada data sebelum "+monthLabel(first)); return; }
+  HOME_M=k===thisMonth()?null:k; render();
+}
+function bindHomeSwipe(){
+  const c=document.getElementById("expCard"); if(!c) return; let x0=null,y0=null;
+  c.addEventListener("touchstart",e=>{x0=e.touches[0].clientX;y0=e.touches[0].clientY;},{passive:true});
+  c.addEventListener("touchend",e=>{ if(x0===null) return; const dx=e.changedTouches[0].clientX-x0, dy=e.changedTouches[0].clientY-y0; x0=null;
+    if(Math.abs(dx)>50 && Math.abs(dx)>Math.abs(dy)*1.5) shiftHome(dx<0?1:-1); },{passive:true});
+}
 function render(){
   document.getElementById("fab").style.display=(S.tab==="ledger")?"flex":"none";
   let html=`<header><div class="brand"><button class="mk" onclick="toggleViewCcy()" title="Ganti mata uang">${S.viewCcy==='IDR'?'Rp':'¥'}</button><h1>Buku Kas</h1></div><span class="pill on" id="savePill">E2EE synced ✓</span></header>`;
@@ -1091,6 +1108,7 @@ function render(){
   else html+=viewStats();
   html+=`<p class="note">${S.updated?"Saved "+new Date(S.updated).toLocaleDateString():"Not saved"} · cloud E2EE synced</p>`;
   document.getElementById("app").innerHTML=html;
+  bindHomeSwipe();
   const nav=document.getElementById("nav");nav.style.display="flex";
   nav.innerHTML=[["home","◎","Home"],["ledger","▤","Ledger"],["invest","▰","Invest"],["stats","◔","Stats"]]
     .map(([t,i,l])=>`<button class="${S.tab===t?'act':''}" onclick="go('${t}')"><span class="ic">${i}</span>${l}</button>`).join("");
@@ -1098,7 +1116,7 @@ function render(){
 function go(t){S.tab=t;persist();render();window.scrollTo(0,0);}
 
 function viewHome(){
-  const n=nw(),c=calc(),snap=S.snapshots.map(s=>s.net);
+  const hm=homeMonth(), n=nw(),c=calc(hm),snap=S.snapshots.map(s=>s.net);
   const conc=n.assets?n.stocks/n.assets*100:0;
   const ef=S.accounts.find(a=>a.app==="JP bank"); const efv=ef?toJ(Number(ef.amount)||0,ef.ccy):0;
   const efp=Math.max(0,Math.min(100,efv/(S.goalEmergency||1)*100));
@@ -1113,8 +1131,12 @@ function viewHome(){
   });
 
   let expHtml = `
-  <div class="panel">
-    <div class="ph"><h2>📊 Pengeluaran Bulan Ini</h2><span class="lbl">${monthLabel(S.cur)}</span></div>
+  <div class="panel" id="expCard" style="touch-action:pan-y">
+    <div class="ph" style="gap:8px">
+      <button class="mbtn" style="width:32px;height:32px;font-size:15px" onclick="shiftHome(-1)" aria-label="Bulan sebelumnya">‹</button>
+      <div style="flex:1;text-align:center"><h2>📊 Pengeluaran ${hm===thisMonth()?"Bulan Ini":monthLabel(hm)}</h2><span class="lbl">${hm===thisMonth()?monthLabel(hm):"geser ← → untuk ganti bulan"}</span></div>
+      <button class="mbtn" style="width:32px;height:32px;font-size:15px;${hm>=thisMonth()?"opacity:.3":""}" onclick="shiftHome(1)" aria-label="Bulan berikutnya">›</button>
+    </div>
     <div style="padding:16px 15px">
       <div style="display:flex; justify-content:space-between; align-items:flex-end;">
         <div class="big" style="color:var(--out)">${disp(c.outT)}</div>
