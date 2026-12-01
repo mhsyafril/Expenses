@@ -252,147 +252,172 @@
 <div class="toast" id="toast"></div>
 
 <script>
-/* ===== E2E Encryption & Storage Backend ===== */
+/* ===== E2E Encryption & Storage Backend (v2) =====
+   - Data dienkripsi AES-GCM 256, kunci dari PBKDF2-SHA256 (600.000 iterasi) + salt acak.
+   - Server (Apps Script) hanya melayani pemegang token auth turunan PIN (PBKDF2 terpisah).
+   - PIN tidak pernah disimpan; yang disimpan di perangkat hanya CryptoKey non-extractable + token auth.
+   - Format lama (CryptoJS passphrase) tetap bisa dibuka, lalu otomatis di-upgrade saat disimpan. */
 const KEY="buku-kas-app-v1";
 const API_URL = "https://script.google.com/macros/s/AKfycbxcUFUFCfkZXwaXkMwwz8ZoBFZ-1mbm4i_2uPwOtbTv6O8AiqRWjuKUnA2_jIuFJYwT/exec";
+const KDF_ITER = 600000, AUTH_ITER = 200000, AUTH_SALT = "bukukas-auth-v1";
 
-// Local state for E2EE
-let currentPin = localStorage.getItem("app_key") || "";
 let inputPin = "";
-let rawCipher = null;
+let rawCipher = null;      // cipher text terakhir dari server/cache
 let isNewUser = false;
 let isUnencryptedMigration = false;
+let SESS = null;           // {key:CryptoKey, salt:Uint8Array, iter, auth}
+let REV = 0;               // revisi data di server (pelindung antar-perangkat)
+let SERVER_MODE = "unknown"; // "secure" | "legacy" | "offline"
+let NEEDS_UPGRADE = false; // data masih format lama → tulis ulang format v2
 
-// Wrapper IndexedDB untuk melewati limit 5MB LocalStorage
+// IndexedDB wrapper (cache data terenkripsi + sesi kunci)
 const IDB = {
   db: null,
-  init: function() {
-    return new Promise((resolve) => {
-      const req = indexedDB.open("BukuKasDB", 1);
-      req.onupgradeneeded = e => e.target.result.createObjectStore("store");
-      req.onsuccess = e => { IDB.db = e.target.result; resolve(); };
-      req.onerror = () => resolve();
-    });
-  },
-  get: function(k) {
-    return new Promise((resolve) => {
-      if (!IDB.db) return resolve(localStorage.getItem(k)); 
-      const tx = IDB.db.transaction("store", "readonly");
-      const req = tx.objectStore("store").get(k);
-      req.onsuccess = e => resolve(e.target.result || localStorage.getItem(k));
-      req.onerror = () => resolve(localStorage.getItem(k));
-    });
-  },
-  set: function(k, v) {
-    return new Promise((resolve) => {
-      localStorage.removeItem(k); // Hapus sisa cache lama agar LocalStorage lega
-      if (!IDB.db) return resolve();
-      const tx = IDB.db.transaction("store", "readwrite");
-      tx.objectStore("store").put(v, k);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-    });
-  }
+  init(){ return new Promise(res=>{ try{ const r=indexedDB.open("BukuKasDB",1);
+      r.onupgradeneeded=e=>e.target.result.createObjectStore("store");
+      r.onsuccess=e=>{IDB.db=e.target.result;res();}; r.onerror=()=>res(); }catch(e){res();} }); },
+  get(k){ return new Promise(res=>{ if(!IDB.db) return res(null);
+      try{ const q=IDB.db.transaction("store","readonly").objectStore("store").get(k);
+        q.onsuccess=e=>res(e.target.result??null); q.onerror=()=>res(null);}catch(e){res(null);} }); },
+  set(k,v){ return new Promise(res=>{ if(!IDB.db) return res();
+      try{ const tx=IDB.db.transaction("store","readwrite"); tx.objectStore("store").put(v,k);
+        tx.oncomplete=()=>res(); tx.onerror=()=>res();}catch(e){res();} }); },
+  del(k){ return new Promise(res=>{ if(!IDB.db) return res();
+      try{ const tx=IDB.db.transaction("store","readwrite"); tx.objectStore("store").delete(k);
+        tx.oncomplete=()=>res(); tx.onerror=()=>res();}catch(e){res();} }); }
 };
 
-const STORE = {
-  get: async (k) => {
-    try {
-      const res = await fetch(API_URL);
-      const text = await res.text();
-      // Pastikan ada data, lalu simpan ke IndexedDB agar bisa diakses saat offline
-      if (text && text.length > 2) {
-        await IDB.set(k, text); 
-        return text;
-      }
-      return null;
-    } catch(e) {
-      // Jika offline/gagal fetch, ambil cache dari IndexedDB
-      return await IDB.get(k); 
+/* ---- crypto helpers ---- */
+const TE=new TextEncoder(), TD=new TextDecoder();
+function b64e(u8){ let s=""; for(let i=0;i<u8.length;i+=0x8000) s+=String.fromCharCode.apply(null,u8.subarray(i,i+0x8000)); return btoa(s); }
+function b64d(s){ const b=atob(s), u=new Uint8Array(b.length); for(let i=0;i<b.length;i++) u[i]=b.charCodeAt(i); return u; }
+function hex(buf){ return [...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,"0")).join(""); }
+async function pinBase(pin){ return crypto.subtle.importKey("raw",TE.encode(pin),"PBKDF2",false,["deriveKey","deriveBits"]); }
+async function deriveAesKey(pin,salt,iter){
+  return crypto.subtle.deriveKey({name:"PBKDF2",salt,iterations:iter,hash:"SHA-256"},await pinBase(pin),{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+}
+async function deriveAuth(pin){
+  return hex(await crypto.subtle.deriveBits({name:"PBKDF2",salt:TE.encode(AUTH_SALT),iterations:AUTH_ITER,hash:"SHA-256"},await pinBase(pin),256));
+}
+async function encryptV2(obj){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const ct=new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM",iv},SESS.key,TE.encode(JSON.stringify(obj))));
+  return ["BK2",b64e(SESS.salt),SESS.iter,b64e(iv),b64e(ct)].join(".");
+}
+function parseV2(txt){ const p=String(txt).split("."); if(p[0]!=="BK2"||p.length!==5) return null;
+  return {salt:b64d(p[1]),iter:parseInt(p[2],10),iv:b64d(p[3]),ct:b64d(p[4])}; }
+async function decryptV2With(key,txt){
+  const v=parseV2(txt); if(!v) return null;
+  try{ const pt=await crypto.subtle.decrypt({name:"AES-GCM",iv:v.iv},key,v.ct); return JSON.parse(TD.decode(pt)); }catch(e){ return null; }
+}
+function decryptLegacy(txt,pin){
+  try{ if(typeof CryptoJS==="undefined") return null;
+    const s=CryptoJS.AES.decrypt(txt,pin).toString(CryptoJS.enc.Utf8); if(!s) return null; return JSON.parse(s); }catch(e){ return null; }
+}
+const sameSalt=(a,b)=>a&&b&&a.length===b.length&&a.every((x,i)=>x===b[i]);
+async function saveSess(){ if(SESS) await IDB.set("sess",{key:SESS.key,salt:SESS.salt,iter:SESS.iter,auth:SESS.auth}); }
+async function makeSess(pin,salt,iter){
+  salt=salt||crypto.getRandomValues(new Uint8Array(16)); iter=iter||KDF_ITER;
+  return {key:await deriveAesKey(pin,salt,iter),salt,iter,auth:await deriveAuth(pin)};
+}
+
+/* ---- server API ---- */
+async function apiGet(auth){
+  const url=API_URL+"?a=get&t="+encodeURIComponent(auth||"")+"&_="+Date.now();
+  const res=await fetch(url,{cache:"no-store"}); const text=await res.text();
+  let j=null; try{ j=JSON.parse(text); }catch(e){}
+  if(j && typeof j==="object" && "ok" in j){ SERVER_MODE="secure"; return j; }
+  SERVER_MODE="legacy"; return {ok:true,legacy:true,data:(text&&text.length>2)?text:null,rev:0};
+}
+async function apiPost(obj){
+  const res=await fetch(API_URL,{method:"POST",body:JSON.stringify(obj),headers:{"Content-Type":"text/plain"}});
+  const text=await res.text(); try{ return JSON.parse(text); }catch(e){ return {ok:true,legacy:true}; }
+}
+async function fetchRemote(auth){
+  try{
+    let r=await apiGet(auth);
+    if(r.ok && r.setup && auth){ // server baru, belum punya token → daftarkan perangkat pertama
+      const i=await apiPost({a:"init",t:auth}); if(!i.ok) return {err:i.err||"init"};
+      r=await apiGet(auth);
     }
-  },
-  set: async (k, v) => {
-    try {
-      await IDB.set(k, v); // Simpan ke storage HP (IndexedDB)
-      await fetch(API_URL, { method: "POST", body: v, headers: { "Content-Type": "text/plain" }});
-    } catch(e) {
-      console.log("Offline mode - Tersimpan lokal, sinkronisasi cloud tertunda.");
-    }
+    if(!r.ok) return {err:r.err||"error"};
+    if(r.data){ await IDB.set(KEY,r.data); }
+    REV=r.rev||0; return {data:r.data||null};
+  }catch(e){
+    SERVER_MODE="offline"; return {data:await IDB.get(KEY), offline:true};
   }
-};
-
-// PIN Input Logic
-function addPin(n) {
-  if (inputPin.length < 6) inputPin += n;
-  updatePinDisplay();
-  if (inputPin.length === 6) setTimeout(checkPin, 150);
-}
-function delPin() {
-  inputPin = inputPin.slice(0, -1);
-  updatePinDisplay();
-  if (isNewUser) document.getElementById("pinMsg").textContent = "PIN ini tidak bisa di-reset. Jangan sampai lupa!";
-  else document.getElementById("pinMsg").textContent = "";
-}
-function updatePinDisplay() {
-  document.getElementById("pinDisplay").textContent = "•".repeat(inputPin.length);
 }
 
-function tryDecrypt(pinStr) {
-   try {
-      const bytes = CryptoJS.AES.decrypt(rawCipher, pinStr);
-      const txt = bytes.toString(CryptoJS.enc.Utf8);
-      if(!txt) return false;
-      const parsed = JSON.parse(txt);
-      if (parsed && parsed.months) { 
-         S = parsed;
-         S.viewCcy = S.viewCcy || "JPY";
-         return true;
-      }
-   } catch(e) {}
-   return false;
+/* ---- PIN screen ---- */
+function addPin(n){ if(inputPin.length<6) inputPin+=n; updatePinDisplay(); if(inputPin.length===6) setTimeout(checkPin,150); }
+function delPin(){ inputPin=inputPin.slice(0,-1); updatePinDisplay();
+  el("pinMsg").textContent = isNewUser ? "PIN ini tidak bisa di-reset. Jangan sampai lupa!" : ""; }
+function updatePinDisplay(){ el("pinDisplay").textContent="•".repeat(inputPin.length); }
+function pinFail(msg){
+  el("pinScreen").classList.remove("hidden"); el("pinMsg").style.color="var(--neg)"; el("pinMsg").textContent=msg; inputPin=""; updatePinDisplay();
+  const scr=el("pinScreen"); scr.style.transform="translateX(10px)";
+  setTimeout(()=>scr.style.transform="translateX(-10px)",50); setTimeout(()=>scr.style.transform="translateX(0)",100);
 }
+function showPin(title,sub,msg){
+  el("pinScreen").classList.remove("hidden");
+  if(title) el("pinTitle").textContent=title; if(sub) el("pinSub").textContent=sub;
+  if(msg!==undefined){ el("pinMsg").textContent=msg; el("pinMsg").style.color="var(--out)"; }
+}
+function adoptState(obj){ S=obj; S.viewCcy=S.viewCcy||"JPY"; migrateState(); }
 
-function checkPin() {
-  if (isNewUser) {
-    currentPin = inputPin;
-    localStorage.setItem("app_key", currentPin);
-    
-    if (!isUnencryptedMigration) {
-       S = DEFAULTS();
+async function checkPin(){
+  const pin=inputPin;
+  el("pinMsg").style.color="var(--muted)"; el("pinMsg").textContent="Membuka kunci…";
+  try{
+    if(isNewUser){
+      SESS=await makeSess(pin);
+      if(!isUnencryptedMigration) S=DEFAULTS();
+      migrateState();
+      if(SERVER_MODE==="secure"){ const i=await apiPost({a:"init",t:SESS.auth}); if(i&&i.ok===false&&i.err!=="exists"){} }
+      await saveSess(); persist(); startApp(); return;
     }
-    
-    // First persist will encrypt using the newly set currentPin
-    persist(); 
+    const auth=await deriveAuth(pin);
+    // Ambil ulang dari server dengan token (server aman menolak tanpa token)
+    if(!rawCipher || SERVER_MODE==="secure" || SERVER_MODE==="unknown"){
+      const r=await fetchRemote(auth);
+      if(r.err==="auth") return pinFail("PIN salah.");
+      if(r.err==="locked") return pinFail("Terlalu banyak percobaan. Coba lagi 15 menit lagi.");
+      if(r.err) return pinFail("Server error: "+r.err);
+      rawCipher=r.data;
+      if(!rawCipher){ isNewUser=true; return checkPin(); }
+    }
+    let obj=null, v2=parseV2(rawCipher);
+    if(v2){
+      const key=await deriveAesKey(pin,v2.salt,v2.iter);
+      obj=await decryptV2With(key,rawCipher);
+      if(obj){ SESS={key,salt:v2.salt,iter:v2.iter,auth}; }
+    }else{
+      obj=decryptLegacy(rawCipher,pin);
+      if(obj){ SESS=await makeSess(pin); NEEDS_UPGRADE=true;
+        await IDB.set("backup-legacy-"+new Date().toISOString().slice(0,10),rawCipher); }
+    }
+    if(!obj || !obj.months) return pinFail("PIN salah! Gagal mendekripsi data.");
+    adoptState(obj); await saveSess();
+    if(SERVER_MODE==="secure" && REV===0){ /* first secure use */ }
     startApp();
-  } else {
-    if (tryDecrypt(inputPin)) {
-      currentPin = inputPin;
-      localStorage.setItem("app_key", currentPin);
-      startApp();
-    } else {
-      document.getElementById("pinMsg").textContent = "PIN Salah! Gagal mendekripsi data.";
-      inputPin = "";
-      updatePinDisplay();
-      const scr = document.getElementById("pinScreen");
-      scr.style.transform = "translateX(10px)";
-      setTimeout(() => scr.style.transform = "translateX(-10px)", 50);
-      setTimeout(() => scr.style.transform = "translateX(0)", 100);
-    }
-  }
+    if(NEEDS_UPGRADE){ persist(); toast("🔐 Data di-upgrade ke enkripsi baru"); }
+  }catch(e){ pinFail("Gagal: "+(e.message||e)); }
 }
 
-function startApp() {
-  document.getElementById("pinScreen").classList.add("hidden");
+function startApp(){
+  el("pinScreen").classList.add("hidden");
+  autoSnapshot();
   render();
-  const p=el("savePill");if(p){p.textContent="saved";p.classList.add("on");}
+  const p=el("savePill"); if(p){p.textContent=SERVER_MODE==="offline"?"offline":"saved";p.classList.add("on");}
   fetchMarketData(true);
 }
 
 /* ===== APP CONSTANTS & DEFAULTS ===== */
-const OUT_CATS=["Groceries","Eating-Out","Shopping","Utilities","Saham","Other"];
-const IN_CATS=["Income","Saham","Other"];
+const OUT_CATS=["Groceries","Eating-Out","Shopping","Sewa","Utilities","Langganan","Transport","Travel","Pendidikan","Kirim uang","Saham","Other","Penyesuaian"];
+const IN_CATS=["Income","Kiriman","Saham","Other","Penyesuaian"];
 const TF_CATS=["Transfer"];
-const COL={"Groceries":"#1F5C56","Eating-Out":"#B5613A","Shopping":"#7C5BAE","Utilities":"#C7913B","Saham":"#3F7DB0","Other":"#8A8569","Income":"#2E7D5B","Transfer":"#3F7DB0"};
+const FIXED_CATS=["Sewa","Utilities","Langganan"]; // pengeluaran tetap
+const COL={"Groceries":"#1F5C56","Eating-Out":"#B5613A","Shopping":"#7C5BAE","Sewa":"#5B4A3A","Utilities":"#C7913B","Langganan":"#A0527A","Transport":"#3F7DB0","Travel":"#2F8F8A","Pendidikan":"#6B7F2A","Kirim uang":"#D08A57","Saham":"#28506F","Other":"#8A8569","Penyesuaian":"#B9B29A","Income":"#2E7D5B","Kiriman":"#5FA37F","Transfer":"#3F7DB0"};
 const QUICK=[
   // === 1. GROCERIES ===
   {l:"Gyomu", d:"Gyomu Super", c:"Groceries", dir:"out"},
@@ -420,13 +445,15 @@ const QUICK=[
   {l:"Jajan", d:"Jajan", c:"Eating-Out", dir:"out"}, // Dipertahankan dari kode lama
 
   // === 3. UTILITIES (Dipertahankan dari kode lama) ===
-  {l:"Apartemen", d:"Apartemen", c:"Utilities", dir:"out", a:26000},
+  {l:"Apartemen", d:"Apartemen", c:"Sewa", dir:"out", a:26000},
   {l:"Gas", d:"Gas", c:"Utilities", dir:"out", a:5000},
   {l:"Air", d:"Air", c:"Utilities", dir:"out", a:4950},
   {l:"Listrik", d:"Listrik", c:"Utilities", dir:"out"},
-  {l:"iPhone", d:"iPhone", c:"Utilities", dir:"out", a:5272},
-  {l:"iCloud", d:"iCloud", c:"Utilities", dir:"out", a:150},
-  {l:"Youtube", d:"Youtube Premium", c:"Utilities", dir:"out", a:570},
+  {l:"iPhone", d:"iPhone (Paidy)", c:"Langganan", dir:"out", a:5272},
+  {l:"iCloud", d:"iCloud", c:"Langganan", dir:"out", a:150},
+  {l:"Youtube", d:"Youtube Premium", c:"Langganan", dir:"out", a:570},
+  {l:"Claude", d:"Claude", c:"Langganan", dir:"out"},
+  {l:"JR", d:"JR", c:"Transport", dir:"out"},
   {l:"Data", d:"Data Internet", c:"Utilities", dir:"out", a:994},
   {l:"Asuransi", d:"Asuransi kesehatan", c:"Utilities", dir:"out", a:2500},
 
@@ -498,8 +525,8 @@ function MO(k){k=k||S.cur;if(!S.months[k])S.months[k]={start:0,tx:[]};return S.m
 function ord(k){return MO(k).tx.slice().sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);}
 function calc(k){const m=MO(k);let bal=m.start||0,inT=0,outT=0;const cats={};
   ord(k).forEach(t=>{
-    if(t.dir==="in"){bal+=t.amt;inT+=t.amt;}
-    else if(t.dir==="out"){bal-=t.amt;outT+=t.amt;cats[t.cat]=(cats[t.cat]||0)+t.amt;}
+    if(t.dir==="in"){bal+=t.amt;if(!isAdj(t))inT+=t.amt;}
+    else if(t.dir==="out"){bal-=t.amt;if(!isAdj(t)){outT+=t.amt;cats[t.cat]=(cats[t.cat]||0)+t.amt;}}
     t._bal=bal;
   });
   return {bal,inT,outT,cats};}
@@ -513,19 +540,318 @@ function nw(){
   return {cash,debt,stocks,assets:cash+stocks,net:cash+stocks-debt};
 }
 
-let saveT;
+/* ===== v2: state migration, per-account balances, reconcile ===== */
+const isAdj=t=>t.cat==="Penyesuaian";
+function migrateState(){
+  S.months=S.months||{}; S.accounts=S.accounts||[]; S.holdings=S.holdings||[]; S.snapshots=S.snapshots||[];
+  S.imports=S.imports||[]; S.ver=2;
+  // daftarkan batch impor manual yang sudah ada agar bisa dibatalkan dari aplikasi
+  const known=new Set(S.imports.map(i=>i.id)), cnt={};
+  Object.values(S.months).forEach(m=>m.tx.forEach(t=>{ if(t.src) cnt[t.src]=(cnt[t.src]||0)+1; }));
+  const label={"paypay-csv":"PayPay CSV (Jul–Nov 2026)","yuchou-jcb":"Yuchou + JCB (Jul–Nov 2026)","cash-est":"Belanja tunai estimasi (Agu–Nov 2026)"};
+  Object.keys(cnt).forEach(id=>{ if(!known.has(id)) S.imports.push({id,at:"2026-12-01",source:label[id]||id,n:cnt[id],adj:false}); });
+}
+function accOf(id){ return S.accounts.find(a=>a.id===id)||null; }
+function nativeAmt(t){ // nominal dalam mata uang akun utama
+  const a=accOf(t.accId);
+  if(t.dir==="tf") return t.tfOut!=null?t.tfOut:(t.rawAmt||t.amt);
+  if(t.rawAmt!=null) return t.rawAmt;
+  return a&&a.ccy!=="JPY"?t.amt*(S.kurs||1):t.amt;
+}
+function allTxSorted(){
+  const L=[]; let i=0;
+  Object.keys(S.months).sort().forEach(k=>S.months[k].tx.forEach(t=>L.push({t,i:i++})));
+  L.sort((a,b)=>a.t.date<b.t.date?-1:a.t.date>b.t.date?1:a.i-b.i);
+  return L.map(x=>x.t);
+}
+// Saldo per akun setelah tiap transaksi, dihitung mundur dari saldo akun saat ini (akurat bila ledger lengkap)
+function computeAccBalances(){
+  const bal={}; S.accounts.forEach(a=>bal[a.id]=Number(a.amount)||0);
+  const L=allTxSorted();
+  for(let j=L.length-1;j>=0;j--){
+    const t=L[j];
+    if(t.accId&&t.accId in bal) t._abal=bal[t.accId];
+    if(t.dir==="tf"){
+      if(t.accId in bal) bal[t.accId]+= (t.tfOut!=null?t.tfOut:(t.rawAmt||t.amt))+(t.tfFee||0);
+      if(t.accId2 in bal) bal[t.accId2]-= (t.tfIn!=null?t.tfIn:(t.rawAmt||t.amt));
+    }else if(t.accId in bal){
+      const v=nativeAmt(t); bal[t.accId]+= t.dir==="in"?-v:v;
+    }
+  }
+}
+function fmtNative(v,ccy){ return ccy==="IDR"?rp(v):yen(v); }
+const fmt2=n=>Number(n).toLocaleString("en-US",{maximumFractionDigits:2});
+function cocokkan(id){
+  const a=accOf(id); if(!a) return;
+  const s=prompt(`Saldo NYATA ${a.name} sekarang (${a.ccy}):\nTercatat: ${fmtNative(a.amount,a.ccy)}`, a.amount);
+  if(s===null) return; const v=parseFloat(String(s).replace(/[^0-9.\-]/g,"")); if(isNaN(v)){ toast("Angka tidak valid"); return; }
+  const diff=Math.round((v-(Number(a.amount)||0))*100)/100;
+  if(!diff){ toast("✓ Saldo sudah cocok"); return; }
+  const date=new Date().toISOString().slice(0,10), abs=Math.abs(diff);
+  MO(date.slice(0,7)).tx.push({id:u(),date,dir:diff>0?"in":"out",cat:"Penyesuaian",desc:"Penyesuaian saldo "+a.name,rawAmt:abs,amt:a.ccy==="JPY"?abs:abs/(S.kurs||1),accId:a.id});
+  a.amount=v; persist(); render();
+  toast(`Selisih ${diff>0?"+":"−"}${fmtNative(abs,a.ccy)} dicatat sebagai penyesuaian`);
+}
+function autoSnapshot(){
+  try{ const n=nw(),mth=new Date().toISOString().slice(0,7);
+    const r={month:mth,net:Math.round(n.net),stocks:Math.round(n.stocks),cash:Math.round(n.cash),debt:Math.round(n.debt)};
+    const i=S.snapshots.findIndex(s=>s.month===mth); if(i>=0) S.snapshots[i]=r; else S.snapshots.push(r);
+    S.snapshots.sort((a,b)=>a.month<b.month?-1:1);
+  }catch(e){}
+}
+
+/* ===== v2: rapikan kategori lama ===== */
+const CAT_RULES=[
+  [/apartemen|\bsewa\b|家賃/i,"Sewa"],
+  [/claude|anthropic|prime|youtube|icloud|netflix|spotify|paidy|iphone|google one|^app$|langganan/i,"Langganan"],
+  [/\bjr\b|jr |bus|kereta|hokuriku|shinkansen|taxi|taksi|train|電車|バス/i,"Transport"],
+  [/agoda|hotel|trip\.com|booking|airbnb|trip\b/i,"Travel"],
+  [/jlpt|日本語能力|kursus|seminar|音響学会|acoustical/i,"Pendidikan"],
+  [/^kirim ke|smiles|city express|\brani\b/i,"Kirim uang"],
+];
+function catMigrationPlan(){
+  const plan=[];
+  Object.keys(S.months).sort().forEach(k=>S.months[k].tx.forEach(t=>{
+    if(t.dir==="out" && ["Utilities","Other","Shopping"].includes(t.cat)){
+      for(const [re,c] of CAT_RULES){ if(re.test(t.desc||"")){ if(c!==t.cat) plan.push({t,to:c}); break; } }
+    }else if(t.dir==="in" && t.cat==="Other" && /^terima dari/i.test(t.desc||"")){ plan.push({t,to:"Kiriman"}); }
+  }));
+  return plan;
+}
+function openCatMigration(){
+  const plan=catMigrationPlan();
+  if(!plan.length){ toast("Kategori sudah rapi ✓"); return; }
+  const grp={}; plan.forEach(p=>{ const key=(p.t.desc||"—")+"|"+p.t.cat+"|"+p.to; grp[key]=(grp[key]||0)+1; });
+  el("sheet").innerHTML=`<div class="grip"></div>
+  <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:18px;margin-bottom:6px">Rapikan kategori</h2>
+  <p style="font-size:12.5px;color:var(--muted);margin-bottom:10px">${plan.length} transaksi lama akan dipindah ke kategori baru. Nominal & saldo tidak berubah.</p>
+  <div class="panel" style="margin-top:0;max-height:50vh;overflow:auto">${Object.entries(grp).sort((a,b)=>b[1]-a[1]).map(([k,n])=>{const [d,f,to]=k.split("|");
+    return `<div class="tx"><div class="mid"><div class="ds">${esc(d)}</div><span class="tg">${f}</span> → <span class="tg" style="background:${COL[to]};color:#fff">${to}</span></div><div class="rt"><div class="a">×${n}</div></div></div>`;}).join("")}</div>
+  <div class="acts" style="margin-top:12px"><button onclick="closeOv()">Batal</button><button class="save" onclick="applyCatMigration()">Pindahkan ${plan.length}</button></div>`;
+  el("ov").classList.add("show");
+}
+function applyCatMigration(){ const plan=catMigrationPlan(); plan.forEach(p=>p.t.cat=p.to); S.catV=2; persist(); closeOv(); render(); toast(`✓ ${plan.length} transaksi dipindah`); }
+
+/* ===== v2: IMPOR (PayPay CSV, JCB CSV, Yuchou CSV, teks tempel) ===== */
+const MERCHANTS=[
+  [/セブン|7-eleven|seven/i,"7-Eleven","Eating-Out"],[/ローソン|lawson/i,"Lawson","Eating-Out"],[/ファミリーマート|familymart/i,"FamilyMart","Eating-Out"],
+  [/coke ?on/i,"Coke ON","Eating-Out"],[/はま寿司/,"Hamasushi","Eating-Out"],[/カレーハウス/,"Curry House","Eating-Out"],[/やよい軒/,"Yayoi-ken","Eating-Out"],
+  [/ほっともっと/,"Hottomotto","Eating-Out"],[/蛮屋/,"Banya","Eating-Out"],[/dominos|ドミノ/i,"Dominos","Eating-Out"],[/焼肉きんぐ/,"Yakiniku King","Eating-Out"],
+  [/ガスト/,"Gusto","Eating-Out"],[/華さん食堂/,"Hanasanshokudo","Eating-Out"],
+  [/モリナガ/,"Morinaga","Groceries"],[/ドラッグストアモリ/,"Drugstore Mori","Groceries"],[/ツルハ/,"Tsuruha","Groceries"],[/halal/i,"Saga Halal Food","Groceries"],
+  [/イオン|aeon/i,"Aeon","Groceries"],[/ココカラ/,"Kokokara Fine","Groceries"],[/サンドラッグ|ダイレックス/,"Direx","Groceries"],[/業務スーパー/,"Gyomu Super","Groceries"],
+  [/グッデイ/,"Good Day","Groceries"],[/コスモス/,"Cosmos","Groceries"],[/ウエルシア/,"Welcia","Groceries"],
+  [/ダイソー/,"Daiso","Shopping"],[/ユニクロ/,"Uniqlo","Shopping"],[/しまむら/,"Shimamura","Shopping"],[/ヤマダ/,"Yamada Denki","Shopping"],[/ドン・?キホーテ/,"Don Quijote","Shopping"],
+  [/メルカリ/,"Mercari","Shopping"],[/amazon ?market|ａｍａｚｏｎ ?ｍａｒｋｅｔ/i,"Amazon","Shopping"],[/amazonプライム|プライム会費/i,"Amazon Prime","Langganan"],[/amazon/i,"Amazon","Shopping"],
+  [/anthropic|claude/i,"Claude","Langganan"],[/apple|アップル/i,"App","Langganan"],[/google/i,"Google","Langganan"],
+  [/九州電力/,"Listrik","Utilities"],[/上下水道/,"Air","Utilities"],[/ユメックス|ガス/,"Gas","Utilities"],[/ソフトバンク|softbank/i,"Data Internet","Utilities"],
+  [/ペイディ|paidy/i,"iPhone (Paidy)","Langganan"],[/シコクホゼイ|国保/,"Asuransi kesehatan","Utilities"],[/セッビカンリ/,"Nihon Setsubi Kanri","Utilities"],
+  [/jr|ｊｒ|列車|鉄道|バス/i,"Transport","Transport"],[/agoda|trip\.com/i,"Travel","Travel"],[/日本語能力/,"JLPT","Pendidikan"],
+  [/まねきねこ|カラオケ/,"Karaoke","Other"],
+];
+const zen2han=s=>String(s||"").replace(/[Ａ-Ｚａ-ｚ０-９．]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFEE0)).replace(/　/g," ");
+function guessCat(desc,dir){
+  const d=zen2han(desc);
+  for(const [re,name,cat] of MERCHANTS){ if(re.test(d)) return {desc:name,cat:dir==="in"?"Other":cat}; }
+  // pelajari dari riwayat: kategori paling sering untuk keterangan yang sama
+  const key=d.toLowerCase().trim(), cnt={};
+  Object.values(S.months).forEach(m=>m.tx.forEach(t=>{ if(t.dir===dir && (t.desc||"").toLowerCase().trim()===key) cnt[t.cat]=(cnt[t.cat]||0)+1; }));
+  const best=Object.entries(cnt).sort((a,b)=>b[1]-a[1])[0];
+  return {desc:d.trim(),cat:best?best[0]:(dir==="in"?"Income":"Other")};
+}
+function parseCSV(text){
+  const rows=[]; let row=[],f="",q=false;
+  text=text.replace(/^﻿/,"");
+  for(let i=0;i<text.length;i++){ const c=text[i];
+    if(q){ if(c==='"'){ if(text[i+1]==='"'){f+='"';i++;} else q=false; } else f+=c; }
+    else if(c==='"') q=true; else if(c===','){row.push(f);f="";} else if(c==='\n'||c==='\r'){ if(c==='\r'&&text[i+1]==='\n') i++; row.push(f); rows.push(row); row=[]; f=""; }
+    else f+=c; }
+  if(f!==""||row.length){row.push(f);rows.push(row);}
+  return rows.filter(r=>r.some(x=>String(x).trim()!==""));
+}
+const num=s=>{ const v=parseFloat(zen2han(s).replace(/[^0-9.\-]/g,"")); return isNaN(v)?0:v; };
+function normDate(s){
+  s=zen2han(s).trim(); let m=s.match(/(\d{4})[\/\-.年](\d{1,2})[\/\-.月](\d{1,2})/);
+  if(m) return `${m[1]}-${m[2].padStart(2,"0")}-${m[3].padStart(2,"0")}`;
+  m=s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})/); if(m) return `${m[3]}-${m[2].padStart(2,"0")}-${m[1].padStart(2,"0")}`;
+  return null;
+}
+function findAcc(re){ const a=S.accounts.find(x=>re.test(x.name)); return a?a.id:null; }
+function parseImport(text,targetId){
+  const rows=parseCSV(text); if(!rows.length) return {kind:"kosong",items:[]};
+  const H=rows[0].map(h=>zen2han(h).trim()), idx=re=>H.findIndex(h=>re.test(h));
+  const items=[], Y=findAcc(/yu.?ch|ゆうちょ/i), P=findAcc(/pay ?pay/i), J=findAcc(/jcb/i), D=findAcc(/dompet|cash|tunai/i), B=findAcc(/bni/i);
+  // --- PayPay ---
+  if(idx(/Transaction ID/i)>=0 && idx(/Amount Outgoing/i)>=0){
+    const iD=idx(/Date/i),iO=idx(/Amount Outgoing \(Yen\)/i),iI=idx(/Amount Incoming \(Yen\)/i),iT=idx(/Transaction Type/i),iB=idx(/Business Name/i),iM=idx(/^Method/i),iX=idx(/Transaction ID/i);
+    const acc=targetId||P, tops={};
+    rows.slice(1).forEach(r=>{
+      const type=r[iT]||"", method=r[iM]||"", date=normDate(r[iD]); if(!date) return;
+      if(/PayPay Point/i.test(method) || /^(Invested|Points)/i.test(type)) return;
+      const out=num(r[iO]), inn=num(r[iI]), ext="pp:"+r[iX]+":"+type;
+      if(/Top-Up/i.test(type)){ (tops[date]=tops[date]||{amt:0,ids:[]}); tops[date].amt+=inn; tops[date].ids.push(ext); return; }
+      if(/Refund/i.test(type)){ items.push({date,dir:"refund",amt:inn,desc:r[iB],ext,acc}); return; }
+      if(/Money Sent/i.test(type)) return items.push({date,dir:"out",amt:out,desc:"Kirim ke "+r[iB],cat:"Kirim uang",ext,acc});
+      if(/Money Received/i.test(type)) return items.push({date,dir:"in",amt:inn,desc:"Terima dari "+r[iB],cat:"Kiriman",ext,acc});
+      if(out>0){ const g=guessCat(r[iB],"out"); items.push({date,dir:"out",amt:out,desc:g.desc,cat:g.cat,ext,acc}); }
+      else if(inn>0){ items.push({date,dir:"in",amt:inn,desc:r[iB]||type,cat:"Other",ext,acc}); }
+    });
+    // refund: batalkan pembayaran yang sama (tanggal & nominal sama)
+    items.filter(x=>x.dir==="refund").forEach(rf=>{ const k=items.findIndex(x=>x.dir==="out"&&x.date===rf.date&&x.amt===rf.amt); if(k>=0) items.splice(k,1);
+      const j=items.indexOf(rf); if(k<0){ rf.dir="in"; rf.cat="Other"; rf.desc="Refund "+rf.desc; } else items.splice(j,1); });
+    Object.entries(tops).forEach(([date,o])=>items.push({date,dir:"tf",amt:o.amt,desc:"Isi Paypay",cat:"Transfer",ext:"pptop:"+date+":"+o.ids.sort().join(","),acc:Y,acc2:acc}));
+    return {kind:"PayPay CSV",items:items.sort((a,b)=>a.date<b.date?-1:1)};
+  }
+  // --- Yuchou (ゆうちょダイレクト) ---
+  const iYin=idx(/受入金額|お預り金額/), iYout=idx(/払出金額|お支払金額/);
+  if(iYin>=0 && iYout>=0){
+    const iD=idx(/取扱日|年月日|日付/), iDs=H.map((h,i)=>/詳細|摘要|取扱区分|内容/.test(h)?i:-1).filter(i=>i>=0), acc=targetId||Y;
+    rows.slice(1).forEach((r,n)=>{
+      const date=normDate(r[iD]); if(!date) return; const inn=num(r[iYin]), out=num(r[iYout]); const desc=iDs.map(i=>r[i]).join(" ").trim();
+      const ext="yc:"+date+":"+inn+":"+out+":"+desc;
+      if(/PAYPAY|ＰＡＹＰＡＹ/i.test(zen2han(desc))&&out) return items.push({date,dir:"tf",amt:out,desc:"Isi Paypay",cat:"Transfer",ext,acc,acc2:P});
+      if(/JCB/i.test(zen2han(desc))&&out) return items.push({date,dir:"tf",amt:out,desc:"Bayar JCB",cat:"Transfer",ext,acc,acc2:J});
+      if(/カード/.test(desc)&&out&&!/JCB/i.test(zen2han(desc))) return items.push({date,dir:"tf",amt:out,desc:"Tarik tunai",cat:"Transfer",ext,acc,acc2:D});
+      if(inn){ const d=zen2han(desc); const c=/ガクセイシエン|奨学/.test(d)?["Mext","Income"]:/給与/.test(d)?["Baito","Income"]:/利子/.test(d)?["Bunga bank","Income"]:[d,"Other"];
+        return items.push({date,dir:"in",amt:inn,desc:c[0],cat:c[1],ext,acc}); }
+      if(out){ const g=guessCat(desc,"out"); items.push({date,dir:"out",amt:out,desc:g.desc,cat:g.cat,ext,acc}); }
+    });
+    return {kind:"Yuchou CSV",items};
+  }
+  // --- JCB (MyJCB 明細CSV) ---
+  const iJamt=idx(/ご利用金額|利用金額|お支払金額/), iJdate=idx(/ご利用日|利用日/), iJshop=idx(/ご利用先|利用店|ご利用店/);
+  if(iJamt>=0 && iJdate>=0){
+    const acc=targetId||J;
+    rows.slice(1).forEach(r=>{ const date=normDate(r[iJdate]); const amt=num(r[iJamt]); if(!date||!amt) return;
+      const g=guessCat(r[iJshop],"out"); items.push({date,dir:amt>0?"out":"in",amt:Math.abs(amt),desc:g.desc,cat:amt>0?g.cat:"Other",ext:"jcb:"+date+":"+amt+":"+r[iJshop],acc}); });
+    return {kind:"JCB CSV",items};
+  }
+  // --- Teks bebas: "2026-12-01 Lawson -342" / "2026/12/01;Lawson;-342" ---
+  const acc=targetId||S.accounts[0]?.id;
+  text.split(/\r?\n/).forEach(line=>{
+    const L=zen2han(line).trim(); if(!L) return; const date=normDate(L); if(!date) return;
+    const m=L.match(/([+\-−]?\s?[¥Rp]*\s?[\d.,]+)\s*$/); if(!m) return;
+    let raw=m[1].replace("−","-").replace(/\s/g,""); const neg=/^-/.test(raw); const amt=Math.abs(num(raw)); if(!amt) return;
+    const dm=L.match(/\d{4}[\/\-.年]\d{1,2}[\/\-.月]\d{1,2}日?|\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{4}/);
+    let desc=L.slice(0,m.index).replace(dm?dm[0]:"","").replace(/[;,|\t]+/g," ").trim();
+    const dir=neg?"out":"in"; const g=guessCat(desc,dir);
+    items.push({date,dir,amt,desc:g.desc||desc,cat:g.cat,ext:"txt:"+date+":"+(neg?"-":"")+amt+":"+desc,acc});
+  });
+  return {kind:"Teks",items};
+}
+let IMP=null;
+function existingKeys(){
+  const ext=new Set(), soft=new Map();
+  Object.values(S.months).forEach(m=>m.tx.forEach(t=>{ if(t.ext) ext.add(t.ext);
+    const k=[t.date,t.dir,Math.round(nativeAmt(t)),t.accId,t.accId2||""].join("|"); soft.set(k,(soft.get(k)||0)+1); }));
+  // multiset: dua transaksi identik di hari yang sama hanya dianggap duplikat sebanyak yang sudah tercatat
+  soft.take=k=>{ const n=soft.get(k)||0; if(n>0){ soft.set(k,n-1); return true; } return false; };
+  return {ext,soft};
+}
+function openImport(){
+  const opts=S.accounts.map(a=>`<option value="${a.id}">${esc(a.name)} (${a.ccy})</option>`).join("");
+  el("sheet").innerHTML=`<div class="grip"></div>
+  <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:18px;margin-bottom:6px">⤓ Impor transaksi</h2>
+  <p style="font-size:12.5px;color:var(--muted);margin-bottom:12px;line-height:1.5">Pilih file CSV (PayPay, JCB, Yuchou Direct) <b>atau</b> tempel teks, satu transaksi per baris:<br><span class="mono" style="font-size:11px">2026-12-01 Lawson -342</span> (minus = keluar)</p>
+  <div class="field"><label>File CSV</label><input id="impFile" type="file" accept=".csv,.txt,text/csv"></div>
+  <div class="field"><label>atau tempel teks</label><textarea id="impText" rows="5" style="width:100%;padding:10px;border-radius:11px;border:1px solid var(--line2);background:var(--card);font-family:'Spline Sans Mono';font-size:12px"></textarea></div>
+  <div class="field"><label>Akun (kosongkan = otomatis)</label><select id="impAcc"><option value="">Otomatis dari jenis file</option>${opts}</select></div>
+  <div class="field" style="display:flex;gap:10px;align-items:flex-start"><input id="impAdj" type="checkbox" style="width:20px;height:20px;margin-top:2px" checked>
+    <label for="impAdj" style="text-transform:none;letter-spacing:0;font-family:'Figtree';font-size:13px;color:var(--ink);display:block">Ubah saldo akun sesuai transaksi<br><span style="color:var(--muted);font-size:11.5px">Matikan bila saldo akun sudah Anda isi sesuai kondisi terbaru (impor riwayat lama).</span></label></div>
+  <div class="acts"><button onclick="closeOv()">Batal</button><button class="save" onclick="readImport()">Baca & pratinjau</button></div>
+  ${S.imports.length?`<div class="panel"><div class="ph"><h2>Riwayat impor</h2><span class="lbl">${S.imports.length}</span></div>
+    ${S.imports.slice().reverse().map(i=>`<div class="tx"><div class="mid"><div class="ds">${esc(i.source)}</div><span class="tg">${i.at} · ${i.n} transaksi${i.adj?" · saldo diubah":""}</span></div><button class="pr-fetch" style="color:var(--neg);border-color:var(--neg)" onclick="undoImport('${i.id}')">Batalkan</button></div>`).join("")}</div>`:""}`;
+  el("ov").classList.add("show");
+}
+async function readImport(){
+  const f=el("impFile").files[0]; let text=el("impText").value;
+  if(f){ const buf=await f.arrayBuffer(); text=new TextDecoder("utf-8").decode(buf);
+    if(/�/.test(text)){ try{ text=new TextDecoder("shift_jis").decode(buf); }catch(e){} } }
+  if(!text.trim()){ toast("Pilih file atau tempel teks dulu"); return; }
+  const r=parseImport(text,el("impAcc").value||null);
+  if(!r.items.length){ toast("Tidak ada transaksi yang terbaca"); return; }
+  const K=existingKeys();
+  r.items.forEach(it=>{ it.dup=K.ext.has(it.ext)||K.soft.take([it.date,it.dir,Math.round(it.amt),it.acc,it.acc2||""].join("|")); it.on=!it.dup&&!!it.acc&&(it.dir!=="tf"||!!it.acc2); });
+  IMP={kind:r.kind,items:r.items,adj:el("impAdj").checked,name:f?f.name:"teks"};
+  drawImport();
+}
+function drawImport(){
+  const it=IMP.items, n=it.filter(x=>x.on).length, dup=it.filter(x=>x.dup).length;
+  const catOpts=(dir,c)=>(dir==="in"?IN_CATS:dir==="out"?OUT_CATS:TF_CATS).map(k=>`<option ${k===c?"selected":""}>${k}</option>`).join("");
+  el("sheet").innerHTML=`<div class="grip"></div>
+  <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:18px">Pratinjau · ${IMP.kind}</h2>
+  <p style="font-size:12px;color:var(--muted);margin:4px 0 10px">${it.length} terbaca · ${dup} sudah ada (dilewati) · saldo akun ${IMP.adj?"<b>diubah</b>":"<b>tidak</b> diubah"}</p>
+  <div class="panel" style="margin-top:0;max-height:58vh;overflow:auto">${it.map((x,i)=>`
+    <div class="tx" style="${x.dup?"opacity:.45":""}">
+      <input type="checkbox" ${x.on?"checked":""} onchange="IMP.items[${i}].on=this.checked;el('impN').textContent=IMP.items.filter(y=>y.on).length" style="width:18px;height:18px;flex:0 0 auto">
+      <div class="mid"><div class="ds">${esc(x.desc||"—")}${x.dup?' <span class="tg">sudah ada</span>':''}${!x.acc||(x.dir==="tf"&&!x.acc2)?' <span class="tg" style="color:var(--neg)">akun?</span>':''}</div>
+        <span class="tg">${x.date}</span> <select style="width:auto;padding:2px 6px;font-size:11px;border-radius:6px" onchange="IMP.items[${i}].cat=this.value">${catOpts(x.dir,x.cat)}</select>
+        <span class="tg">${esc(accOf(x.acc)?.name||"?")}${x.dir==="tf"?" ➔ "+esc(accOf(x.acc2)?.name||"?"):""}</span></div>
+      <div class="rt"><div class="a ${x.dir==='in'?'amt-in':x.dir==='out'?'amt-out':'amt-tf'}">${x.dir==='in'?'+':x.dir==='out'?'−':'⇋'}${nf(x.amt)}</div></div>
+    </div>`).join("")}</div>
+  <div class="acts" style="margin-top:12px"><button onclick="openImport()">Kembali</button><button class="save" onclick="commitImport()">Impor <span id="impN">${n}</span></button></div>`;
+}
+function applyBal(t,sign){ // sign=+1 terapkan, -1 batalkan
+  if(t.dir==="tf"){ const a=accOf(t.accId),b=accOf(t.accId2);
+    if(a) a.amount-=sign*((t.tfOut||0)+(t.tfFee||0)); if(b) b.amount+=sign*(t.tfIn||0); }
+  else { const a=accOf(t.accId); if(a){ const v=nativeAmt(t); a.amount+= sign*(t.dir==="in"?v:-v); } }
+}
+function commitImport(){
+  const sel=IMP.items.filter(x=>x.on&&x.acc&&(x.dir!=="tf"||x.acc2)); if(!sel.length){ toast("Tidak ada yang dipilih"); return; }
+  const id="imp-"+Date.now();
+  sel.forEach(x=>{
+    const a=accOf(x.acc), toJp=v=>a&&a.ccy!=="JPY"?v/(S.kurs||1):v; let t;
+    if(x.dir==="tf"){ const b=accOf(x.acc2); const tin=(a&&b&&a.ccy!==b.ccy)?(b.ccy==="IDR"?Math.round(x.amt*(S.kurs||1)):Math.round(x.amt/(S.kurs||1))):x.amt;
+      t={id:u(),date:x.date,dir:"tf",cat:"Transfer",desc:x.desc,amt:toJp(x.amt),tfOut:x.amt,tfFee:0,tfIn:tin,accId:x.acc,accId2:x.acc2}; }
+    else t={id:u(),date:x.date,dir:x.dir,cat:x.cat,desc:x.desc,rawAmt:x.amt,amt:toJp(x.amt),accId:x.acc};
+    t.src=id; t.ext=x.ext; MO(x.date.slice(0,7)).tx.push(t); if(IMP.adj) applyBal(t,1);
+  });
+  S.imports.push({id,at:new Date().toISOString().slice(0,10),source:IMP.kind+" · "+IMP.name,n:sel.length,adj:IMP.adj});
+  IMP=null; persist(); closeOv(); render(); toast(`✓ ${sel.length} transaksi diimpor`);
+}
+function undoImport(id){
+  const im=S.imports.find(i=>i.id===id); if(!im) return;
+  if(!confirm(`Batalkan impor "${im.source}" (${im.n} transaksi)?${im.adj?" Saldo akun ikut dikembalikan.":""}`)) return;
+  let n=0; Object.values(S.months).forEach(m=>{ m.tx=m.tx.filter(t=>{ if(t.src===id){ if(im.adj) applyBal(t,-1); n++; return false; } return true; }); });
+  S.imports=S.imports.filter(i=>i.id!==id); persist(); closeOv(); render(); toast(`Dibatalkan: ${n} transaksi dihapus`);
+}
+
+let saveT, SAVING=false, SAVE_AGAIN=false;
+function setPill(t,on){ const p=document.getElementById("savePill"); if(p){p.textContent=t;p.classList.toggle("on",!!on);} }
 function persist(){
   S.updated=new Date().toISOString();
-  const p=document.getElementById("savePill");
-  if(p){p.textContent="syncing ☁️...";p.classList.remove("on");}
+  setPill("syncing ☁️...",false);
   clearTimeout(saveT);
-  saveT=setTimeout(async()=>{
-    // ENCRYPT THE DATA BEFORE SAVING
-    const cipherText = CryptoJS.AES.encrypt(JSON.stringify(S), currentPin).toString();
-    await STORE.set(KEY, cipherText);
-    
-    if(p){p.textContent="E2EE synced ✓";p.classList.add("on");}
-  }, 1000);
+  saveT=setTimeout(flushSave,900);
+}
+async function flushSave(){
+  if(!SESS) return;
+  if(SAVING){ SAVE_AGAIN=true; return; }
+  SAVING=true;
+  try{
+    const cipher=await encryptV2(S);
+    await IDB.set(KEY,cipher); rawCipher=cipher;
+    if(SERVER_MODE==="legacy"){
+      await fetch(API_URL,{method:"POST",body:cipher,headers:{"Content-Type":"text/plain"}});
+      NEEDS_UPGRADE=false; setPill("synced (server lama) ⚠",false);
+    }else{
+      const r=await apiPost({a:"set",t:SESS.auth,rev:REV,data:cipher});
+      if(r.ok){ REV=r.rev; NEEDS_UPGRADE=false; await IDB.set("dirty",false); setPill("E2EE synced ✓",true); }
+      else if(r.err==="conflict"){
+        // Data di server lebih baru (diubah dari perangkat lain) → muat versi server, jangan timpa
+        const obj=await decryptV2With(SESS.key,r.data);
+        if(obj){ REV=r.rev; adoptState(obj); rawCipher=r.data; await IDB.set(KEY,r.data); render();
+          toast("⚠ Data diubah di perangkat lain — versi terbaru dimuat. Ulangi perubahan terakhir Anda."); setPill("E2EE synced ✓",true); }
+        else { setPill("konflik ⚠",false); toast("Konflik data: PIN berubah di perangkat lain? Buka ulang aplikasi."); }
+      }else if(r.err==="auth"||r.err==="locked"){ setPill("ditolak ⚠",false); toast("Server menolak (PIN berubah di perangkat lain?). Buka ulang aplikasi."); }
+      else { setPill("gagal sync ⚠",false); }
+    }
+  }catch(e){
+    await IDB.set("dirty",true); SERVER_MODE = SERVER_MODE==="secure"?"secure":SERVER_MODE;
+    setPill("offline · tersimpan lokal",false);
+  }finally{
+    SAVING=false; if(SAVE_AGAIN){ SAVE_AGAIN=false; flushSave(); }
+  }
 }
 
 function toast(t){const e=document.getElementById("toast");e.textContent=t;e.classList.add("show");clearTimeout(e._h);e._h=setTimeout(()=>e.classList.remove("show"),3200);}
@@ -533,7 +859,7 @@ function toast(t){const e=document.getElementById("toast");e.textContent=t;e.cla
 /* ============================================================
    ===== ROBUST MARKET DATA  (multi-source, honest status) =====
    ============================================================ */
-const USE_APPS_SCRIPT_PROXY = true; 
+const USE_APPS_SCRIPT_PROXY = false; // server baru tidak lagi menjadi proxy terbuka 
 const PROXIES = [
   (url)=>`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}&_=${Date.now()}`,
   (url)=>`https://corsproxy.io/?url=${encodeURIComponent(url)}`,
@@ -727,7 +1053,7 @@ function donut(items,size){
   return `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">${segs}</svg>`;
 }
 function areaChart(vals,W,H){
-  if(vals.length<2)return `<div class="empty" style="padding:18px">Need 2+ months of history.<br>Tap “Snapshot now” to start the trend.</div>`;
+  if(vals.length<2)return `<div class="empty" style="padding:18px">Grafik muncul setelah 2+ bulan.<br>Net worth dicatat otomatis setiap bulan saat aplikasi dibuka.</div>`;
   const P=6,mn=Math.min(...vals),mx=Math.max(...vals),sp=(mx-mn)||1;
   const pts=vals.map((v,i)=>[P+i*(W-2*P)/(vals.length-1),P+(H-2*P)*(1-(v-mn)/sp)]);
   const ln=pts.map((p,i)=>(i?"L":"M")+p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" ");
@@ -757,6 +1083,8 @@ function toggleViewCcy(){ S.viewCcy=S.viewCcy==='IDR'?'JPY':'IDR';persist();rend
 function render(){
   document.getElementById("fab").style.display=(S.tab==="ledger")?"flex":"none";
   let html=`<header><div class="brand"><button class="mk" onclick="toggleViewCcy()" title="Ganti mata uang">${S.viewCcy==='IDR'?'Rp':'¥'}</button><h1>Buku Kas</h1></div><span class="pill on" id="savePill">E2EE synced ✓</span></header>`;
+  if(SERVER_MODE==="legacy") html+=`<div class="install" style="border-color:var(--neg)"><div>⚠ <b>Server belum diamankan.</b> Data sudah memakai enkripsi baru, tapi Apps Script lama masih bisa diakses siapa saja yang tahu alamatnya. Pasang Apps Script versi baru (lihat panduan).</div></div>`;
+  try{ computeAccBalances(); }catch(e){}
   if(S.tab==="home")html+=viewHome();
   else if(S.tab==="ledger")html+=viewLedger();
   else if(S.tab==="invest")html+=viewInvest();
@@ -857,7 +1185,7 @@ function viewLedger(){
     <button class="madd" onclick="newMonth()">＋BLN</button>
   </div>
   <div class="panel">
-    <div class="sum-top"><div><div class="lbl">Saldo akhir</div><div class="bal">${disp(c.bal)}</div></div>
+    <div class="sum-top"><div><div class="lbl">Arus bersih bulan ini</div><div class="bal" style="color:${c.inT-c.outT>=0?'var(--in)':'var(--out)'}">${c.inT-c.outT>=0?'+':'−'}${disp(Math.abs(c.inT-c.outT))}</div></div>
       <div class="io"><span class="i">▲ ${disp(c.inT,false)}</span><span class="o">▼ ${disp(c.outT,false)}</span></div></div>
     <div style="padding:2px 12px 14px">
       ${Object.keys(c.cats).length?Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>{
@@ -870,7 +1198,7 @@ function viewLedger(){
     </div>
   </div>
   <div class="panel">
-    <div class="ph"><h2>Entries</h2><span class="lbl">${MO().tx.length}</span></div>
+    <div class="ph"><h2>Entries</h2><button class="madd" onclick="openImport()">⤓ IMPOR</button></div>
     ${tx.length?tx.map(t=>{
       const d=new Date(t.date);
       const acc = t.accId ? S.accounts.find(a=>a.id===t.accId) : null;
@@ -885,10 +1213,8 @@ function viewLedger(){
       return `<div class="tx" onclick="openTx('${t.id}')">
       <div class="dt">${monthShort(t.date.slice(0,7))}<b>${d.getUTCDate()}</b></div>
       <div class="mid"><div class="ds">${esc(t.desc)||"—"}</div><span class="tg">${t.cat}</span>${dtL}</div>
-      <div class="rt"><div class="a ${t.dir==='in'?'amt-in':t.dir==='out'?'amt-out':'amt-tf'}">${t.dir==='in'?'+':t.dir==='out'?'−':'⇋'}${disp(t.amt,false)}</div><div class="b">${disp(t._bal,false)}</div></div></div>`;}).join("")
-      :`<div class="empty">Empty month. Carry-over: <b>${disp(MO().start||0)}</b><br><br>Tap ＋ to add a transaction.</div>`}
-    <div class="row" style="border-top:1px solid var(--line2)"><span class="lbl f1">Saldo bulan lalu (carry)</span>
-      <input class="vv" type="number" inputmode="numeric" value="${MO().start||0}" onchange="MO().start=parseFloat(this.value)||0;persist();render()"></div>
+      <div class="rt"><div class="a ${t.dir==='in'?'amt-in':t.dir==='out'?'amt-out':'amt-tf'}">${t.dir==='in'?'+':t.dir==='out'?'−':'⇋'}${disp(t.amt,false)}</div><div class="b">${acc&&t._abal!=null?esc(acc.name)+" "+fmtNative(t._abal,acc.ccy):""}</div></div></div>`;}).join("")
+      :`<div class="empty">Belum ada transaksi bulan ini.<br><br>Tap ＋ untuk menambah, atau ⤓ IMPOR.</div>`}
   </div>`;
 }
 
@@ -941,7 +1267,7 @@ function viewInvest(){
     ${S.holdings.map(h=>{const vIDR=holdVal(h),vJ=holdJ(h),gain=((h.last-h.avg)*(h.lots*100)),gp=h.avg?((h.last/h.avg-1)*100):0;
       return `<div class="hold" onclick="openHold('${h.id}')">
         <div class="hm"><div class="t">${esc(h.broker)} · ${esc(h.ticker)}</div>
-          <div class="s">${Number(h.lots).toLocaleString("en-US", {maximumFractionDigits: 4})} lot · Rp${nf(h.last)} (avg ${nf(h.avg)})</div></div>
+          <div class="s">${Number(h.lots).toLocaleString("en-US", {maximumFractionDigits: 4})} lot · Rp${nf(h.last)} (avg ${fmt2(h.avg)})</div></div>
         <div class="hv"><div class="a">${disp(vJ)}</div>
           <div class="g ${gain>=0?'gp':'gn'}">${gain>=0?'+':''}${nf(gain)} Rp · ${gp.toFixed(1)}%</div></div></div>`;}).join("")}
     <button class="addmini" onclick="openHold()">＋ ADD HOLDING</button>
@@ -960,6 +1286,7 @@ function viewInvest(){
           <div class="acc-row2">
             <span style="font-size:12px;color:var(--faint);font-family:'Spline Sans Mono'">Saldo:</span>
             <input class="acc-amt" type="number" inputmode="decimal" value="${a.amount}" onchange="upAcc('${a.id}','amount',this.value)" placeholder="0">
+            <button class="pr-fetch" onclick="cocokkan('${a.id}')" title="Masukkan saldo nyata; selisih dicatat sebagai penyesuaian">⚖ Cocokkan</button>
           </div>
         </div>
       `).join("")}
@@ -982,7 +1309,7 @@ function openPrices(){
     <div class="pr-row" id="prr-${h.id}">
       <div class="pr-id">
         <div class="t">${esc(h.broker)} · ${esc(h.ticker)}</div>
-        <div class="s">${Number(h.lots).toLocaleString("en-US",{maximumFractionDigits:4})} lot · avg ${nf(h.avg)}</div>
+        <div class="s">${Number(h.lots).toLocaleString("en-US",{maximumFractionDigits:4})} lot · avg ${fmt2(h.avg)}</div>
       </div>
       <a href="${link}" target="_blank" rel="noopener" class="pr-fetch" style="text-decoration:none;color:var(--blue);border-color:rgba(63,125,176,.4)">↗ ${sym}</a>
       <div class="pr-in"><input id="pin-${h.id}" type="number" inputmode="decimal" step="any" value="${h.last}" placeholder="Rp"></div>
@@ -1033,41 +1360,59 @@ function savePrices(){
   persist();closeOv();render();toast("Harga tersimpan ✓");
 }
 
+function monthKeysUntilNow(n){
+  const ks=Object.keys(S.months).filter(k=>S.months[k].tx.length).sort(); return ks.slice(-n);
+}
 function viewStats(){
-  const keys=Object.keys(S.months).sort().slice(-6);
-  const totCat={};Object.keys(S.months).forEach(k=>{const c=calc(k);for(const x in c.cats)totCat[x]=(totCat[x]||0)+c.cats[x];});
+  const keys=monthKeysUntilNow(6);
+  const rows=keys.map(k=>{const c=calc(k); const fixed=FIXED_CATS.reduce((s,x)=>s+(c.cats[x]||0),0);
+    return {k,inT:c.inT,outT:c.outT,fixed,vari:c.outT-fixed,sr:c.inT?((c.inT-c.outT)/c.inT*100):0,cats:c.cats};});
+  const totCat={}; rows.forEach(r=>{for(const x in r.cats) totCat[x]=(totCat[x]||0)+r.cats[x];});
   const ci=Object.entries(totCat).sort((a,b)=>b[1]-a[1]).map(([l,v])=>({label:l,val:v,color:COL[l]||"#8A8569"}));
   const cTot=ci.reduce((s,i)=>s+i.val,0);
-  const c=calc(),sr=c.inT?((c.inT-c.outT)/c.inT*100):0;
+  const nowK=new Date().toISOString().slice(0,7), done=rows.filter(r=>r.k<nowK), R=done.length?done:rows; // rata-rata dari bulan yang sudah lengkap
+  const avg=f=>R.length?R.reduce((s,r)=>s+f(r),0)/R.length:0;
+  const avgOut=avg(r=>r.outT), avgFix=avg(r=>r.fixed), avgIn=avg(r=>r.inT), avgSr=avgIn?((avgIn-avgOut)/avgIn*100):0;
+  const plan=catMigrationPlan();
   return `
+  ${plan.length?`<div class="install" style="border-style:solid;border-color:var(--gold)"><div>🗂 <b>${plan.length} transaksi</b> bisa dipindah ke kategori baru (Sewa, Langganan, Transport, Travel, …).</div><button class="pr-fetch" onclick="openCatMigration()">Lihat</button></div>`:""}
+  <div class="grid2">
+    <div class="card"><div class="k">Rata-rata keluar / bln</div><div class="v">${disp(avgOut)}</div><div class="s">${R.length} bulan lengkap terakhir</div></div>
+    <div class="card"><div class="k">Tingkat tabungan</div><div class="v" style="color:${avgSr>=0?'var(--in)':'var(--neg)'}">${avgSr.toFixed(0)}%</div><div class="s">rata-rata ${R.length} bln</div></div>
+    <div class="card"><div class="k">Pengeluaran tetap</div><div class="v">${disp(avgFix)}</div><div class="s">sewa, utilitas, langganan</div></div>
+    <div class="card"><div class="k">Tidak tetap</div><div class="v">${disp(avgOut-avgFix)}</div><div class="s">rata-rata / bln</div></div>
+  </div>
   <div class="panel">
-    <div class="ph"><h2>Net-worth trend</h2><button class="madd" onclick="snapNow()">＋ Snapshot now</button></div>
-    <div style="padding:14px">${areaChart(S.snapshots.map(s=>s.net).length?S.snapshots.map(s=>s.net):[],460,140)}</div>
+    <div class="ph"><h2>Net worth per bulan</h2><span class="lbl">otomatis</span></div>
+    <div style="padding:14px">${areaChart(S.snapshots.map(s=>s.net),460,140)}</div>
     ${S.snapshots.slice(-6).reverse().map(s=>`<div class="tx"><div class="mid"><div class="ds mono" style="font-size:13px">${s.month}</div></div><div class="rt"><div class="a">${disp(s.net)}</div></div></div>`).join("")}
   </div>
   <div class="panel">
-    <div class="ph"><h2>In vs Out</h2><span class="lbl">last ${keys.length} mo</span></div>
+    <div class="ph"><h2>Masuk vs keluar</h2><span class="lbl">${keys.length} bln</span></div>
     <div style="padding:14px 8px 6px">${barsIO(keys,460,150)}</div>
-    <div class="legend"><div class="lg"><span class="dot" style="background:#2E7D5B"></span>Masuk (in)</div><div class="lg"><span class="dot" style="background:#B5613A"></span>Keluar (out)</div></div>
+    <div class="legend"><div class="lg"><span class="dot" style="background:#2E7D5B"></span>Masuk</div><div class="lg"><span class="dot" style="background:#B5613A"></span>Keluar</div></div>
+    ${rows.slice().reverse().map(r=>`<div class="tx"><div class="mid"><div class="ds">${monthLabel(r.k)}</div><span class="tg">tetap ${disp(r.fixed,false)} · lain ${disp(r.vari,false)}</span></div>
+      <div class="rt"><div class="a">${disp(r.outT,false)}</div><div class="b" style="color:${r.sr>=0?'var(--in)':'var(--neg)'}">tabungan ${r.sr.toFixed(0)}%</div></div></div>`).join("")}
   </div>
   <div class="panel">
-    <div class="ph"><h2>Spending by category</h2><span class="lbl">all months</span></div>
+    <div class="ph"><h2>Pengeluaran per kategori</h2><span class="lbl">${keys.length} bln</span></div>
     <div style="display:flex;align-items:center;gap:14px;padding:16px">
       <div style="flex:0 0 auto">${donut(ci.length?ci:[{label:"–",val:1,color:"#E2DBC4"}],132)}</div>
-      <div style="flex:1">${ci.map(it=>`<div class="lg"><span class="dot" style="background:${it.color}"></span>${it.label}<span class="vv">${(cTot?it.val/cTot*100:0).toFixed(0)}%</span></div>`).join("")||'<span style="color:var(--muted);font-size:12px">No data yet</span>'}</div>
+      <div style="flex:1">${ci.map(it=>`<div class="lg"><span class="dot" style="background:${it.color}"></span>${it.label}<span class="vv">${(cTot?it.val/cTot*100:0).toFixed(0)}%</span></div>`).join("")||'<span style="color:var(--muted);font-size:12px">Belum ada data</span>'}</div>
     </div>
   </div>
-  <div class="grid2">
-    <div class="card"><div class="k">Savings rate</div><div class="v" style="color:${sr>=0?'var(--in)':'var(--neg)'}">${sr.toFixed(0)}%</div><div class="s">this month</div></div>
-    <div class="card"><div class="k">Avg spend/day</div><div class="v">${disp(c.outT/elapsed(S.cur))}</div><div class="s">${monthShort(S.cur)}</div></div>
-  </div>
   <div class="frow">
-    <button class="fb" onclick="exportCSV()">Export CSV → Excel</button>
-    <button class="fb" onclick="exportJSON()">Backup JSON</button>
+    <button class="fb" onclick="openImport()">⤓ Impor transaksi</button>
+    <button class="fb" onclick="exportCSV()">Export CSV</button>
   </div>
+  <div class="frow"><button class="fb" onclick="exportJSON()">Backup JSON (tidak terenkripsi)</button></div>
   <details><summary>PENGATURAN & KEAMANAN</summary>
+    <p class="note" style="margin-top:4px">Server: <b>${SERVER_MODE==="secure"?"aman (token) ✓":SERVER_MODE==="legacy"?"versi lama ⚠":SERVER_MODE}</b> · enkripsi AES-GCM + PBKDF2 ${KDF_ITER.toLocaleString()}×</p>
     <div class="frow">
-      <button class="fb" onclick="gantiPin()">Ubah PIN Akses</button>
+      <button class="fb" onclick="gantiPin()">Ubah PIN</button>
+      <button class="fb" onclick="kunciSekarang()">🔒 Kunci perangkat ini</button>
+    </div>
+    <div class="frow">
       <button class="fb" style="border-color:var(--neg);color:var(--neg)" onclick="resetAll()">Hapus Semua Data</button>
     </div>
   </details>`;
@@ -1291,77 +1636,60 @@ function exportCSV(){const L=["BUKU KAS,"+new Date().toLocaleString(),"","KEKAYA
   dl("buku-kas.csv","text/csv",L.join("\n"));}
 
 // Exporting JSON will now export DECRYPTED data so you have a readable backup file
-function exportJSON(){dl("buku-kas-backup.json","application/json",JSON.stringify(S,null,2));}
+function exportJSON(){if(!confirm("File backup ini TIDAK terenkripsi (berisi semua data keuangan). Simpan di tempat aman. Lanjut?"))return;dl("buku-kas-backup.json","application/json",JSON.stringify(S,null,2));}
 
 function dl(n,t,d){const b=new Blob([d],{type:t}),url=URL.createObjectURL(b),a=document.createElement("a");a.href=url;a.download=n;a.click();setTimeout(()=>URL.revokeObjectURL(url),800);toast("Downloaded "+n);}
 function resetAll(){if(!confirm("Erase everything and restore your seeded situation?"))return;S=DEFAULTS();persist();render();toast("Reset");}
-function gantiPin() {
-  const newPin1 = prompt("Masukkan 6-digit PIN BARU Anda:");
-  if (!newPin1 || newPin1.length !== 6 || isNaN(newPin1)) {
-    alert("Batal. PIN harus persis 6 angka.");
-    return;
+async function gantiPin(){
+  if(SERVER_MODE==="offline"){ alert("Harus online untuk mengganti PIN."); return; }
+  const p1=prompt("Masukkan 6-digit PIN BARU Anda:");
+  if(!p1||!/^\d{6}$/.test(p1)){ alert("Batal. PIN harus persis 6 angka."); return; }
+  const p2=prompt("Konfirmasi PIN BARU Anda:");
+  if(p1!==p2){ alert("Batal. PIN konfirmasi tidak cocok!"); return; }
+  if(!confirm("Yakin ganti PIN? Perangkat lain akan diminta PIN baru.")) return;
+  toast("🔐 Mengganti PIN…");
+  const oldAuth=SESS.auth, ns=await makeSess(p1);
+  const oldSess=SESS; SESS=ns; const cipher=await encryptV2(S);
+  if(SERVER_MODE==="secure"){
+    const r=await apiPost({a:"rekey",t:oldAuth,nt:ns.auth,rev:REV,data:cipher});
+    if(!r.ok){ SESS=oldSess; alert("Gagal ganti PIN: "+(r.err||"error")+(r.err==="conflict"?" (data berubah di perangkat lain, buka ulang dulu)":"")); return; }
+    REV=r.rev;
+  }else{
+    await fetch(API_URL,{method:"POST",body:cipher,headers:{"Content-Type":"text/plain"}});
   }
-  
-  const newPin2 = prompt("Konfirmasi PIN BARU Anda:");
-  if (newPin1 !== newPin2) {
-    alert("Batal. PIN konfirmasi tidak cocok!");
-    return;
-  }
-  
-  if (confirm("Yakin ingin mengganti PIN? Semua device lain akan diminta PIN baru ini nanti.")) {
-    // Timpa PIN yang sedang aktif di memori
-    currentPin = newPin1;
-    localStorage.setItem("app_key", currentPin);
-    
-    // Simpan ulang (fungsi persist otomatis menggunakan currentPin yang baru untuk mengenkripsi)
-    persist(); 
-    alert("Berhasil! Data sekarang diamankan dengan PIN baru Anda.");
-  }
+  await IDB.set(KEY,cipher); rawCipher=cipher; await saveSess();
+  alert("Berhasil! Data sekarang diamankan dengan PIN baru.");
 }
-/* ===== APP BOOTSTRAP (Fetch -> PIN -> Decrypt -> Start) ===== */
-/* ===== APP BOOTSTRAP (Fetch -> PIN -> Decrypt -> Start) ===== */
+async function kunciSekarang(){ await IDB.del("sess"); location.reload(); }
+
+/* ===== APP BOOTSTRAP (Session → Fetch → Decrypt → Start) ===== */
 (async function(){
-  await IDB.init(); // Wajib ditambahkan agar database lokal siap
-  rawCipher = await STORE.get(KEY);
+  await IDB.init();
+  // Bersihkan PIN polos dari versi lama, tapi pakai sekali untuk membuka & upgrade otomatis
+  const legacyPin=localStorage.getItem("app_key"); localStorage.removeItem("app_key");
+  const st=await IDB.get("sess");
+  if(st&&st.key&&st.auth){ SESS={key:st.key,salt:st.salt,iter:st.iter,auth:st.auth}; }
+  else if(legacyPin&&/^\d{4,6}$/.test(legacyPin)){ inputPin=legacyPin; }
 
-  const pinTitle = document.getElementById("pinTitle");
-  const pinSub = document.getElementById("pinSub");
-  const pinMsg = document.getElementById("pinMsg");
+  const r=await fetchRemote(SESS?SESS.auth:(inputPin?await deriveAuth(inputPin):""));
+  rawCipher=r.data;
 
-  // Determine if it's a completely new user, or if they have unencrypted data in the cloud
-  if (!rawCipher || rawCipher === "{}" || rawCipher.length < 10) {
-    isNewUser = true;
-    document.getElementById("pinScreen").classList.remove("hidden");
-    pinTitle.textContent = "Setup Keamanan";
-    pinSub.textContent = "Buat 6-digit PIN baru untuk mengenkripsi database Anda.";
-    pinMsg.textContent = "PIN ini tidak bisa di-reset. Jangan sampai lupa!";
-    pinMsg.style.color = "var(--out)";
-  } 
-  else if (rawCipher.startsWith("{") && rawCipher.length > 20) {
-    // Migration: Cloud has data, but it's not encrypted yet (from previous version)
-    isNewUser = true;
-    isUnencryptedMigration = true;
-    try { S = JSON.parse(rawCipher); S.viewCcy = S.viewCcy || "JPY"; } catch(e) { S = DEFAULTS(); }
-    
-    document.getElementById("pinScreen").classList.remove("hidden");
-    pinTitle.textContent = "Amankan Data";
-    pinSub.textContent = "Data lama belum terenkripsi. Buat 6-digit PIN untuk menguncinya sekarang.";
-    pinMsg.textContent = "PIN ini tidak bisa di-reset. Jangan sampai lupa!";
-    pinMsg.style.color = "var(--out)";
-  } 
-  else {
-    // Normal Flow: Cloud has encrypted data
-    if (currentPin && currentPin.length >= 4) {
-       // Auto-unlock using saved pin
-       if (tryDecrypt(currentPin)) {
-          return startApp();
-       } else {
-          currentPin = "";
-          localStorage.removeItem("app_key");
-       }
-    }
-    // Show Unlock Screen
-    document.getElementById("pinScreen").classList.remove("hidden");
+  if(r.err==="auth"&&SESS){ await IDB.del("sess"); SESS=null; }
+  if(SESS && rawCipher && parseV2(rawCipher) && sameSalt(parseV2(rawCipher).salt,SESS.salt)){
+    const obj=await decryptV2With(SESS.key,rawCipher);
+    if(obj&&obj.months){ adoptState(obj); if(await IDB.get("dirty")) persist(); return startApp(); }
+  }
+  if(inputPin){ isNewUser=false; return checkPin(); } // auto-unlock sekali dengan PIN lama yang tersimpan
+
+  if(!rawCipher && SERVER_MODE!=="secure"){
+    isNewUser=true;
+    showPin("Setup Keamanan","Buat 6-digit PIN baru untuk mengenkripsi database Anda.","PIN ini tidak bisa di-reset. Jangan sampai lupa!");
+  }else if(rawCipher && rawCipher.startsWith("{") && rawCipher.length>20 && SERVER_MODE==="legacy"){
+    isNewUser=true; isUnencryptedMigration=true;
+    try{ S=JSON.parse(rawCipher); S.viewCcy=S.viewCcy||"JPY"; }catch(e){ S=DEFAULTS(); }
+    showPin("Amankan Data","Data lama belum terenkripsi. Buat 6-digit PIN untuk menguncinya sekarang.","PIN ini tidak bisa di-reset. Jangan sampai lupa!");
+  }else{
+    showPin("Buku Kas Terkunci", SERVER_MODE==="offline"?"Offline — membuka data tersimpan di perangkat.":"Masukkan PIN Anda.", "");
   }
 })();
 </script>
