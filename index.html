@@ -1097,6 +1097,28 @@ function bindHomeSwipe(){
   c.addEventListener("touchend",e=>{ if(x0===null) return; const dx=e.changedTouches[0].clientX-x0, dy=e.changedTouches[0].clientY-y0; x0=null;
     if(Math.abs(dx)>50 && Math.abs(dx)>Math.abs(dy)*1.5) shiftHome(dx<0?1:-1); },{passive:true});
 }
+/* ===== Rincian transaksi per kategori (dari Home & Ledger) ===== */
+function openCatList(month,cat){
+  const L=MO(month).tx.filter(t=>t.dir==="out"&&t.cat===cat).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0);
+  const tot=L.reduce((s,t)=>s+t.amt,0);
+  const grp={}; L.forEach(t=>{const k=(t.desc||"—").trim(); (grp[k]=grp[k]||{n:0,v:0}); grp[k].n++; grp[k].v+=t.amt;});
+  const top=Object.entries(grp).sort((a,b)=>b[1].v-a[1].v).slice(0,3);
+  el("sheet").innerHTML=`<div class="grip"></div>
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
+    <span style="width:14px;height:14px;border-radius:4px;background:${COL[cat]||'#8A8569'}"></span>
+    <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:19px;flex:1">${esc(cat)}</h2>
+    <span class="mono" style="font-weight:700;font-size:17px;color:var(--out)">${disp(tot)}</span>
+  </div>
+  <p style="font-size:12px;color:var(--muted);margin-bottom:10px">${monthLabel(month)} · ${L.length} transaksi${top.length?` · terbanyak: ${top.map(([k,o])=>esc(k)+(o.n>1?" ×"+o.n:"")).join(", ")}`:""}</p>
+  <div class="panel" style="margin-top:0;max-height:62vh;overflow:auto">${L.length?L.map(t=>{const a=accOf(t.accId);
+    return `<div class="tx" onclick="closeOv();S.cur='${month}';openTx('${t.id}')">
+      <div class="dt">${monthShort(t.date.slice(0,7))}<b>${Number(t.date.slice(8,10))}</b></div>
+      <div class="mid"><div class="ds">${esc(t.desc)||"—"}</div>${a?`<span class="tg">${esc(a.name)}</span>`:""}</div>
+      <div class="rt"><div class="a amt-out">−${disp(t.amt,false)}</div></div></div>`;}).join(""):`<div class="empty">Tidak ada transaksi.</div>`}</div>
+  <p class="note">Ketuk transaksi untuk mengubah atau memindahkan kategorinya.</p>
+  <div class="acts"><button onclick="closeOv()">Tutup</button></div>`;
+  el("ov").classList.add("show");
+}
 function render(){
   document.getElementById("fab").style.display=(S.tab==="ledger")?"flex":"none";
   let html=`<header><div class="brand"><button class="mk" onclick="toggleViewCcy()" title="Ganti mata uang">${S.viewCcy==='IDR'?'Rp':'¥'}</button><h1>Buku Kas</h1></div><span class="pill on" id="savePill">E2EE synced ✓</span></header>`;
@@ -1148,13 +1170,13 @@ function viewHome(){
         ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>`<div style="height:100%;width:${(c.cats[k]/c.outT*100)}%;background:${COL[k]||'#8A8569'}"></div>`).join('') : '<div style="width:100%;background:var(--line)"></div>'}
       </div>
       <div style="margin-top:12px">
-        ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).slice(0,4).map(k=>`
-          <div style="display:flex;justify-content:space-between;margin-bottom:8px;font-size:13px;align-items:center;">
+        ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>`
+          <div onclick="openCatList('${hm}','${k}')" style="display:flex;justify-content:space-between;padding:7px 0;font-size:13px;align-items:center;cursor:pointer;border-bottom:1px dashed var(--line)">
             <div style="display:flex;align-items:center;gap:8px">
               <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${COL[k]||'#8A8569'}"></span>
-              ${k}
+              ${k} <span style="color:var(--faint);font-size:11px">${(c.cats[k]/c.outT*100).toFixed(0)}%</span>
             </div>
-            <span class="mono">${disp(c.cats[k], false)}</span>
+            <span class="mono">${disp(c.cats[k], false)} <span style="color:var(--faint)">›</span></span>
           </div>
         `).join('') : '<div class="empty" style="padding:0">Belum ada pengeluaran bulan ini.</div>'}
       </div>
@@ -1214,7 +1236,7 @@ function viewLedger(){
     <div style="padding:2px 12px 14px">
       ${Object.keys(c.cats).length?Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>{
         const v=c.cats[k],p=c.outT?v/c.outT*100:0;
-        return `<div style="display:flex;align-items:center;gap:10px;padding:8px 4px">
+        return `<div onclick="openCatList('${S.cur}','${k}')" style="display:flex;align-items:center;gap:10px;padding:8px 4px;cursor:pointer">
           <span style="width:88px;font-size:12.5px;font-weight:500">${k}</span>
           <span style="flex:1;height:7px;background:var(--card2);border-radius:5px;overflow:hidden"><i style="display:block;height:100%;width:${p.toFixed(0)}%;background:${COL[k]||'#8A8569'}"></i></span>
           <span class="mono" style="font-size:12px;min-width:96px;text-align:right">${disp(v,false)} <span style="color:var(--faint);font-size:10px">${p.toFixed(0)}%</span></span></div>`;
