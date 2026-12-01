@@ -523,13 +523,13 @@ const daysIn=k=>{const[y,m]=k.split("-").map(Number);return new Date(y,m,0).getD
 function elapsed(k){const n=new Date(),c=MK(n.getFullYear(),n.getMonth()+1);return k===c?n.getDate():(k>c?1:daysIn(k));}
 function MO(k){k=k||S.cur;if(!S.months[k])S.months[k]={start:0,tx:[]};return S.months[k];}
 function ord(k){return MO(k).tx.slice().sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);}
-function calc(k){const m=MO(k);let bal=m.start||0,inT=0,outT=0;const cats={};
+function calc(k){const m=MO(k);let bal=m.start||0,inT=0,outT=0;const cats={},inCats={};
   ord(k).forEach(t=>{
-    if(t.dir==="in"){bal+=t.amt;if(!isAdj(t))inT+=t.amt;}
+    if(t.dir==="in"){bal+=t.amt;if(!isAdj(t)){inT+=t.amt;inCats[t.cat]=(inCats[t.cat]||0)+t.amt;}}
     else if(t.dir==="out"){bal-=t.amt;if(!isAdj(t)){outT+=t.amt;cats[t.cat]=(cats[t.cat]||0)+t.amt;}}
     t._bal=bal;
   });
-  return {bal,inT,outT,cats};}
+  return {bal,inT,outT,cats,inCats};}
 const toJ=(a,c)=>c==="JPY"?a:a/(S.kurs||1);
 function holdVal(h){return (Number(h.lots)||0)*100*(Number(h.last)||0);} 
 function holdJ(h){return holdVal(h)/(S.kurs||1);}
@@ -1098,23 +1098,25 @@ function bindHomeSwipe(){
     if(Math.abs(dx)>50 && Math.abs(dx)>Math.abs(dy)*1.5) shiftHome(dx<0?1:-1); },{passive:true});
 }
 /* ===== Rincian transaksi per kategori (dari Home & Ledger) ===== */
-function openCatList(month,cat){
-  const L=MO(month).tx.filter(t=>t.dir==="out"&&t.cat===cat).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0);
+function openCatList(month,cat,dir){
+  dir=dir||"out"; const isIn=dir==="in";
+  // cat "*" = semua kategori (untuk ketuk total Pemasukan); penyesuaian tidak ikut dihitung
+  const L=MO(month).tx.filter(t=>t.dir===dir&&(cat==="*"?!isAdj(t):t.cat===cat)).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0);
   const tot=L.reduce((s,t)=>s+t.amt,0);
   const grp={}; L.forEach(t=>{const k=(t.desc||"—").trim(); (grp[k]=grp[k]||{n:0,v:0}); grp[k].n++; grp[k].v+=t.amt;});
   const top=Object.entries(grp).sort((a,b)=>b[1].v-a[1].v).slice(0,3);
   el("sheet").innerHTML=`<div class="grip"></div>
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:4px">
-    <span style="width:14px;height:14px;border-radius:4px;background:${COL[cat]||'#8A8569'}"></span>
-    <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:19px;flex:1">${esc(cat)}</h2>
-    <span class="mono" style="font-weight:700;font-size:17px;color:var(--out)">${disp(tot)}</span>
+    <span style="width:14px;height:14px;border-radius:4px;background:${cat==="*"?'var(--in)':(COL[cat]||'#8A8569')}"></span>
+    <h2 style="font-family:'Bricolage Grotesque';font-weight:800;font-size:19px;flex:1">${cat==="*"?(isIn?"Semua Pemasukan":"Semua Pengeluaran"):esc(cat)}</h2>
+    <span class="mono" style="font-weight:700;font-size:17px;color:var(${isIn?'--in':'--out'})">${disp(tot)}</span>
   </div>
   <p style="font-size:12px;color:var(--muted);margin-bottom:10px">${monthLabel(month)} · ${L.length} transaksi${top.length?` · terbanyak: ${top.map(([k,o])=>esc(k)+(o.n>1?" ×"+o.n:"")).join(", ")}`:""}</p>
   <div class="panel" style="margin-top:0;max-height:62vh;overflow:auto">${L.length?L.map(t=>{const a=accOf(t.accId);
     return `<div class="tx" onclick="closeOv();S.cur='${month}';openTx('${t.id}')">
       <div class="dt">${monthShort(t.date.slice(0,7))}<b>${Number(t.date.slice(8,10))}</b></div>
-      <div class="mid"><div class="ds">${esc(t.desc)||"—"}</div>${a?`<span class="tg">${esc(a.name)}</span>`:""}</div>
-      <div class="rt"><div class="a amt-out">−${disp(t.amt,false)}</div></div></div>`;}).join(""):`<div class="empty">Tidak ada transaksi.</div>`}</div>
+      <div class="mid"><div class="ds">${esc(t.desc)||"—"}</div>${cat==="*"?`<span class="tg">${esc(t.cat)}</span>`:""}${a?`<span class="tg">${esc(a.name)}</span>`:""}</div>
+      <div class="rt"><div class="a ${isIn?'amt-in':'amt-out'}">${isIn?'+':'−'}${disp(t.amt,false)}</div></div></div>`;}).join(""):`<div class="empty">Tidak ada transaksi.</div>`}</div>
   <p class="note">Ketuk transaksi untuk mengubah atau memindahkan kategorinya.</p>
   <div class="acts"><button onclick="closeOv()">Tutup</button></div>`;
   el("ov").classList.add("show");
@@ -1161,8 +1163,8 @@ function viewHome(){
     </div>
     <div style="padding:16px 15px">
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center">
-        <div><div class="lbl">Pemasukan</div><div class="mono" style="font-weight:600;font-size:16px;color:var(--in);margin-top:4px">+${disp(c.inT,false)}</div></div>
-        <div><div class="lbl">Pengeluaran</div><div class="mono" style="font-weight:600;font-size:16px;color:var(--out);margin-top:4px">−${disp(c.outT,false)}</div></div>
+        <div onclick="openCatList('${hm}','*','in')" style="cursor:pointer"><div class="lbl">Pemasukan ›</div><div class="mono" style="font-weight:600;font-size:16px;color:var(--in);margin-top:4px">+${disp(c.inT,false)}</div></div>
+        <div onclick="openCatList('${hm}','*','out')" style="cursor:pointer"><div class="lbl">Pengeluaran ›</div><div class="mono" style="font-weight:600;font-size:16px;color:var(--out);margin-top:4px">−${disp(c.outT,false)}</div></div>
         <div><div class="lbl">Selisih</div><div class="mono" style="font-weight:700;font-size:16px;color:${c.inT-c.outT>=0?'var(--in)':'var(--neg)'};margin-top:4px">${c.inT-c.outT>=0?'+':'−'}${disp(Math.abs(c.inT-c.outT),false)}</div></div>
       </div>
       <div style="text-align:center;font-size:11px;color:var(--faint);font-family:'Spline Sans Mono';margin-top:6px">${S.viewCcy==='IDR'?'dalam Rupiah':'dalam Yen'} · transfer antarakun & penyesuaian tidak dihitung</div>
@@ -1179,6 +1181,21 @@ function viewHome(){
             <span class="mono">${disp(c.cats[k], false)} <span style="color:var(--faint)">›</span></span>
           </div>
         `).join('') : '<div class="empty" style="padding:0">Belum ada pengeluaran bulan ini.</div>'}
+      </div>
+      <div style="margin-top:18px;padding-top:12px;border-top:1px solid var(--line)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <span class="lbl" style="color:var(--in)">💰 Pemasukan</span>
+          <span class="mono" style="font-size:13px;color:var(--in);font-weight:600">+${disp(c.inT,false)}</span>
+        </div>
+        ${Object.keys(c.inCats).length ? Object.keys(c.inCats).sort((a,b)=>c.inCats[b]-c.inCats[a]).map(k=>`
+          <div onclick="openCatList('${hm}','${k}','in')" style="display:flex;justify-content:space-between;padding:7px 0;font-size:13px;align-items:center;cursor:pointer;border-bottom:1px dashed var(--line)">
+            <div style="display:flex;align-items:center;gap:8px">
+              <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${COL[k]||'var(--in)'}"></span>
+              ${k} <span style="color:var(--faint);font-size:11px">${c.inT?(c.inCats[k]/c.inT*100).toFixed(0):0}% · ${MO(hm).tx.filter(t=>t.dir==='in'&&t.cat===k).length}×</span>
+            </div>
+            <span class="mono" style="color:var(--in)">+${disp(c.inCats[k], false)} <span style="color:var(--faint)">›</span></span>
+          </div>
+        `).join('') : '<div class="empty" style="padding:0">Belum ada pemasukan bulan ini.</div>'}
       </div>
     </div>
   </div>`;
