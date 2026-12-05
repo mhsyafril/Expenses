@@ -548,7 +548,7 @@ function nw(){
 const isAdj=t=>t.cat==="Penyesuaian";
 function migrateState(){
   S.months=S.months||{}; S.accounts=S.accounts||[]; S.holdings=S.holdings||[]; S.snapshots=S.snapshots||[];
-  S.imports=S.imports||[]; S.ver=2; seedExtras();
+  S.imports=S.imports||[]; S.ver=2; seedExtras(); fixTxMonths();
   // daftarkan batch impor manual yang sudah ada agar bisa dibatalkan dari aplikasi
   const known=new Set(S.imports.map(i=>i.id)), cnt={};
   Object.values(S.months).forEach(m=>m.tx.forEach(t=>{ if(t.src) cnt[t.src]=(cnt[t.src]||0)+1; }));
@@ -1820,7 +1820,13 @@ window.updTf = function(){
 };
 
 /* ===== transaction sheet ===== */
-function openTx(id){editId=id||null;const t=id?MO().tx.find(x=>x.id===id):null;txDir=t?t.dir:"out";txCat=t?t.cat:"Groceries";drawTx(t);document.getElementById("ov").classList.add("show");if(!t)setTimeout(()=>{const a=document.getElementById(txDir==='tf'?'tfOut':'amt');if(a)a.focus();},120);}
+/* Transaksi selalu disimpan di bulan sesuai tanggalnya (bukan bulan yang sedang dibuka) */
+function findTx(id){ for(const k in S.months){ const t=S.months[k].tx.find(x=>x.id===id); if(t) return {t,k}; } return {t:null,k:null}; }
+function placeTx(t){ const k=(t.date||"").slice(0,7); if(!/^\d{4}-\d{2}$/.test(k)) return S.cur;
+  Object.keys(S.months).forEach(m=>{ if(m!==k) S.months[m].tx=S.months[m].tx.filter(x=>x!==t); });
+  const M=MO(k); if(!M.tx.includes(t)) M.tx.push(t); return k; }
+function fixTxMonths(){ let n=0; Object.keys(S.months).forEach(k=>S.months[k].tx.slice().forEach(t=>{ const m=(t.date||"").slice(0,7); if(/^\d{4}-\d{2}$/.test(m)&&m!==k){ placeTx(t); n++; } })); return n; }
+function openTx(id){editId=id||null;const t=id?findTx(id).t:null;txDir=t?t.dir:"out";txCat=t?t.cat:"Groceries";drawTx(t);document.getElementById("ov").classList.add("show");if(!t)setTimeout(()=>{const a=document.getElementById(txDir==='tf'?'tfOut':'amt');if(a)a.focus();},120);}
 
 function drawTx(t){
   const cats=txDir==="out"?OUT_CATS:txDir==="in"?IN_CATS:TF_CATS;
@@ -1891,7 +1897,7 @@ function setDir(d){
   txDir=d;
   if(d==="tf") txCat="Transfer";
   else if((d==="out"?OUT_CATS:IN_CATS).indexOf(txCat)<0) txCat=d==="out"?"Groceries":"Income";
-  const t=editId?MO().tx.find(x=>x.id===editId):null;
+  const t=editId?findTx(editId).t:null;
   const a=val(oldDir==='tf'?'tfOut':'amt'),ds=val("desc"),dt=val("date");
   let ac=val("txAcc"),ac2=val("txAcc2");
 
@@ -1935,14 +1941,14 @@ function saveTx(){
     const baseAmt = nA && nA.ccy === "JPY" ? tfOut : tfOut / (S.kurs || 1);
 
     if(editId){
-      const t=MO().tx.find(x=>x.id===editId);
+      const t=findTx(editId).t;
       if(t){
         if(t.accId){const oA=S.accounts.find(a=>a.id===t.accId);if(oA)oA.amount+=(t.tfOut||t.rawAmt||t.amt)+(t.tfFee||0);}
         if(t.accId2){const oB=S.accounts.find(a=>a.id===t.accId2);if(oB)oB.amount-=(t.tfIn||t.rawAmt||t.amt);}
       }
       Object.assign(t,{amt:baseAmt, tfOut, tfFee, tfIn, desc, date, dir:txDir, cat:txCat, accId, accId2});
     } else {
-      MO().tx.push({id:u(), amt:baseAmt, tfOut, tfFee, tfIn, desc, date, dir:txDir, cat:txCat, accId, accId2});
+      MO(date.slice(0,7)).tx.push({id:u(), amt:baseAmt, tfOut, tfFee, tfIn, desc, date, dir:txDir, cat:txCat, accId, accId2});
     }
 
     if(nA) nA.amount -= (tfOut + tfFee);
@@ -1953,26 +1959,28 @@ function saveTx(){
     const baseAmt = nA && nA.ccy === "JPY" ? inputAmt : inputAmt / (S.kurs || 1);
 
     if(editId){
-      const t=MO().tx.find(x=>x.id===editId);
+      const t=findTx(editId).t;
       if(t && t.accId){
         const oA=S.accounts.find(a=>a.id===t.accId);
         if(oA) { const oAmt = (t.rawAmt|| (oA.ccy==="JPY"?t.amt:t.amt*(S.kurs||1))); if(t.dir==="in") oA.amount-=oAmt; else oA.amount+=oAmt; }
       }
       Object.assign(t,{amt:baseAmt, rawAmt:inputAmt, desc, date, dir:txDir, cat:txCat, accId});
     } else {
-      MO().tx.push({id:u(), amt:baseAmt, rawAmt:inputAmt, desc, date, dir:txDir, cat:txCat, accId});
+      MO(date.slice(0,7)).tx.push({id:u(), amt:baseAmt, rawAmt:inputAmt, desc, date, dir:txDir, cat:txCat, accId});
     }
 
     if(nA){ if(txDir==="in") nA.amount+=inputAmt; else nA.amount-=inputAmt; }
     if(txDir==="out") S.lastOutAccId = accId;
   }
 
-  persist();closeOv();render();toast("Tersimpan ✓");
+  if(editId){ const t=findTx(editId).t; if(t) placeTx(t); }
+  const km=date.slice(0,7);
+  persist();closeOv();render();toast(km!==S.cur?"Tersimpan ✓ di "+monthLabel(km):"Tersimpan ✓");
 }
 
 function delTx(id){
   if(!confirm("Hapus transaksi ini?"))return;
-  const t=MO().tx.find(x=>x.id===id);
+  const {t,k:tk}=findTx(id);
   if(t){
     if(t.dir==="tf"){
       if(t.accId){const a=S.accounts.find(a=>a.id===t.accId);if(a)a.amount+=(t.tfOut||t.rawAmt||t.amt)+(t.tfFee||0);}
@@ -1984,7 +1992,7 @@ function delTx(id){
       }
     }
   }
-  MO().tx=MO().tx.filter(x=>x.id!==id);
+  if(tk) S.months[tk].tx=S.months[tk].tx.filter(x=>x.id!==id);
   persist();closeOv();render();
 }
 
