@@ -1077,6 +1077,65 @@ function barsIO(keys,W,H){
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}">${b}</svg>`;
 }
 
+/* ===== Statistik: grafik net worth bisa diketuk + selisih per bulan ===== */
+let NW_SEL=null, SR_OPEN=false;
+function selNW(i){ NW_SEL=i; render(); }
+function toggleSR(){ SR_OPEN=!SR_OPEN; render(); }
+const shortV=j=>{ const v=(S.viewCcy==="IDR")?j*(S.kurs||1):j, a=Math.abs(v), sg=v<0?"-":"";
+  if(a>=1e9) return sg+(a/1e9).toFixed(1).replace(/\.0$/,"")+"M";
+  if(a>=1e6) return sg+(a/1e6).toFixed(a>=1e7?0:1).replace(/\.0$/,"")+"jt";
+  if(a>=1e3) return sg+Math.round(a/1e3)+"rb";
+  return sg+Math.round(a); };
+const monthTick=k=>{ const [y,m]=k.split("-"); return monthShort(k)+" '"+y.slice(2); };
+function nwChart(snaps,W,H){
+  if(snaps.length<2) return areaChart(snaps.map(s=>s.net),W,H);
+  const L=44,R=12,T=12,B=26, n=snaps.length, vals=snaps.map(s=>s.net);
+  const mn=Math.min(0,...vals), mx=Math.max(...vals), sp=(mx-mn)||1;
+  const X=i=>L+i*(W-L-R)/(n-1), Y=v=>T+(H-T-B)*(1-(v-mn)/sp);
+  const sel=(NW_SEL==null||NW_SEL>=n)?n-1:NW_SEL;
+  const ln=vals.map((v,i)=>(i?"L":"M")+X(i).toFixed(1)+" "+Y(v).toFixed(1)).join(" ");
+  const ar=ln+` L${X(n-1).toFixed(1)} ${Y(mn).toFixed(1)} L${X(0).toFixed(1)} ${Y(mn).toFixed(1)} Z`;
+  let g="";
+  [mn,(mn+mx)/2,mx].forEach(v=>{ const y=Y(v).toFixed(1);
+    g+=`<line x1="${L}" x2="${W-R}" y1="${y}" y2="${y}" stroke="#E2DBC4" stroke-width="1" stroke-dasharray="3 3"/>`;
+    g+=`<text x="${L-6}" y="${(+y+3.5).toFixed(1)}" font-size="10" fill="#A39C84" text-anchor="end" font-family="Spline Sans Mono">${shortV(v)}</text>`; });
+  const step=Math.max(1,Math.ceil(n/6));
+  snaps.forEach((s,i)=>{ if(i%step===0||i===n-1){ if(i===n-1 && i%step!==0 && (n-1)%step<step/2) return;
+    g+=`<text x="${X(i).toFixed(1)}" y="${H-8}" font-size="10" fill="#A39C84" text-anchor="${i===0?'start':i===n-1?'end':'middle'}" font-family="Spline Sans Mono">${monthTick(s.month)}</text>`; }});
+  const sx=X(sel).toFixed(1), sy=Y(vals[sel]).toFixed(1);
+  const hw=(W-L-R)/(n-1);
+  const hits=snaps.map((s,i)=>`<rect x="${(X(i)-hw/2).toFixed(1)}" y="0" width="${hw.toFixed(1)}" height="${H}" fill="transparent" style="cursor:pointer" onclick="selNW(${i})"/>`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="display:block;width:100%;height:auto">
+    <defs><linearGradient id="ag2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1F5C56" stop-opacity=".28"/><stop offset="1" stop-color="#1F5C56" stop-opacity="0"/></linearGradient></defs>
+    ${g}<path d="${ar}" fill="url(#ag2)"/><path d="${ln}" fill="none" stroke="#1F5C56" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    ${vals.map((v,i)=>`<circle cx="${X(i).toFixed(1)}" cy="${Y(v).toFixed(1)}" r="1.8" fill="#FBF8EF" stroke="#1F5C56" stroke-width="1.2"/>`).join("")}
+    <line x1="${sx}" x2="${sx}" y1="${T}" y2="${Y(mn).toFixed(1)}" stroke="#B5613A" stroke-width="1" stroke-dasharray="3 3"/>
+    <circle cx="${sx}" cy="${sy}" r="4.5" fill="#B5613A" stroke="#FBF8EF" stroke-width="1.5"/>
+    ${hits}</svg>`;
+}
+function nwReadout(snaps){
+  if(!snaps.length) return "";
+  const n=snaps.length, i=(NW_SEL==null||NW_SEL>=n)?n-1:NW_SEL, s=snaps[i], p=i?snaps[i-1]:null, d=p?s.net-p.net:null;
+  return `<div style="padding:12px 16px 0">
+    <div class="lbl">${monthLabel(s.month)}${i===n-1?" · terbaru":""}</div>
+    <div style="font-size:22px;font-weight:600;margin-top:2px">${disp(s.net)}
+      ${d==null?"":`<span style="font-size:12px;font-weight:500;color:${d>=0?'var(--in)':'var(--neg)'}">${d>=0?"▲":"▼"} ${disp(Math.abs(d))} vs bln lalu</span>`}</div>
+    <div style="font-size:11px;color:var(--faint);margin-top:2px">saham ${disp(s.stocks||0)} · kas ${disp(s.cash||0)} · utang ${disp(s.debt||0)} — ketuk grafik untuk bulan lain</div>
+  </div>`;
+}
+function barsNet(rows,W,H){
+  const P=10,T=16,B=36, vals=rows.map(r=>r.inT-r.outT);
+  const mx=Math.max(0,...vals), mn=Math.min(0,...vals), sp=(mx-mn)||1;
+  const Y=v=>T+(H-T-B)*(1-(v-mn)/sp), y0=Y(0);
+  const gw=(W-2*P)/rows.length, bw=Math.min(22,gw*0.55);
+  let b=`<line x1="${P}" x2="${W-P}" y1="${y0.toFixed(1)}" y2="${y0.toFixed(1)}" stroke="#A39C84" stroke-width="1"/>`;
+  rows.forEach((r,i)=>{ const v=vals[i], x=P+i*gw+gw/2, y=Y(v), top=Math.min(y,y0), h=Math.max(1,Math.abs(y-y0));
+    b+=`<rect x="${(x-bw/2).toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${v>=0?'#2E7D5B':'#B5613A'}"/>`;
+    b+=`<text x="${x.toFixed(1)}" y="${(v>=0?top-4:top+h+11).toFixed(1)}" font-size="9" fill="${v>=0?'#2E7D5B':'#B5613A'}" text-anchor="middle" font-family="Spline Sans Mono">${shortV(v)}</text>`;
+    b+=`<text x="${x.toFixed(1)}" y="${H-6}" font-size="10" fill="#A39C84" text-anchor="middle" font-family="Spline Sans Mono">${monthShort(r.k)}</text>`; });
+  return `<svg viewBox="0 0 ${W} ${H}" style="display:block;width:100%;height:auto">${b}</svg>`;
+}
+
 /* ===== views ===== */
 function toggleViewCcy(){ S.viewCcy=S.viewCcy==='IDR'?'JPY':'IDR';persist();render(); }
 
@@ -1437,25 +1496,28 @@ function viewStats(){
   const avg=f=>R.length?R.reduce((s,r)=>s+f(r),0)/R.length:0;
   const avgOut=avg(r=>r.outT), avgFix=avg(r=>r.fixed), avgIn=avg(r=>r.inT), avgSr=avgIn?((avgIn-avgOut)/avgIn*100):0;
   const plan=catMigrationPlan();
+  const netRows=monthKeysUntilNow(12).map(k=>{const c=calc(k);return {k,inT:c.inT,outT:c.outT,cats:c.cats,sr:c.inT?((c.inT-c.outT)/c.inT*100):0};});
   return `
   ${plan.length?`<div class="install" style="border-style:solid;border-color:var(--gold)"><div>🗂 <b>${plan.length} transaksi</b> bisa dipindah ke kategori baru (Sewa, Langganan, Transport, Travel, …).</div><button class="pr-fetch" onclick="openCatMigration()">Lihat</button></div>`:""}
   <div class="grid2">
     <div class="card"><div class="k">Rata-rata keluar / bln</div><div class="v">${disp(avgOut)}</div><div class="s">${R.length} bulan lengkap terakhir</div></div>
-    <div class="card"><div class="k">Tingkat tabungan</div><div class="v" style="color:${avgSr>=0?'var(--in)':'var(--neg)'}">${avgSr.toFixed(0)}%</div><div class="s">rata-rata ${R.length} bln</div></div>
+    <div class="card" style="cursor:pointer" onclick="toggleSR()"><div class="k">Tingkat tabungan</div><div class="v" style="color:${avgSr>=0?'var(--in)':'var(--neg)'}">${avgSr.toFixed(0)}%</div>
+      ${SR_OPEN?`<div class="s" style="color:var(--ink,inherit)">sisa <b style="color:${avgIn-avgOut>=0?'var(--in)':'var(--neg)'}">${disp(avgIn-avgOut)}</b> / bln<br>masuk ${disp(avgIn)}<br>keluar ${disp(avgOut)}</div>`:`<div class="s">rata-rata ${R.length} bln · ketuk untuk jumlah</div>`}</div>
     <div class="card"><div class="k">Pengeluaran tetap</div><div class="v">${disp(avgFix)}</div><div class="s">sewa, utilitas, langganan</div></div>
     <div class="card"><div class="k">Tidak tetap</div><div class="v">${disp(avgOut-avgFix)}</div><div class="s">rata-rata / bln</div></div>
   </div>
   <div class="panel">
     <div class="ph"><h2>Net worth per bulan</h2><span class="lbl">otomatis</span></div>
-    <div style="padding:14px">${areaChart(S.snapshots.map(s=>s.net),460,140)}</div>
+    ${nwReadout(S.snapshots)}
+    <div style="padding:10px 8px 6px">${nwChart(S.snapshots,460,170)}</div>
     ${S.snapshots.slice(-6).reverse().map(s=>`<div class="tx"><div class="mid"><div class="ds mono" style="font-size:13px">${s.month}</div></div><div class="rt"><div class="a">${disp(s.net)}</div></div></div>`).join("")}
   </div>
   <div class="panel">
-    <div class="ph"><h2>Masuk vs keluar</h2><span class="lbl">${keys.length} bln</span></div>
-    <div style="padding:14px 8px 6px">${barsIO(keys,460,150)}</div>
-    <div class="legend"><div class="lg"><span class="dot" style="background:#2E7D5B"></span>Masuk</div><div class="lg"><span class="dot" style="background:#B5613A"></span>Keluar</div></div>
-    ${rows.slice().reverse().map(r=>`<div class="tx"><div class="mid"><div class="ds">${monthLabel(r.k)}</div><span class="tg">tetap ${disp(r.fixed,false)} · lain ${disp(r.vari,false)}</span></div>
-      <div class="rt"><div class="a">${disp(r.outT,false)}</div><div class="b" style="color:${r.sr>=0?'var(--in)':'var(--neg)'}">tabungan ${r.sr.toFixed(0)}%</div></div></div>`).join("")}
+    <div class="ph"><h2>Selisih per bulan</h2><span class="lbl">masuk − keluar · ${netRows.length} bln</span></div>
+    <div style="padding:14px 8px 6px">${barsNet(netRows,460,160)}</div>
+    <div class="legend"><div class="lg"><span class="dot" style="background:#2E7D5B"></span>Sisa (bisa disisihkan)</div><div class="lg"><span class="dot" style="background:#B5613A"></span>Defisit</div></div>
+    ${netRows.slice().reverse().map(r=>{const d=r.inT-r.outT, sh=r.cats.Saham||0; return `<div class="tx"><div class="mid"><div class="ds">${monthLabel(r.k)}</div><span class="tg">masuk ${disp(r.inT,false)} · keluar ${disp(r.outT,false)}${sh?` · saham ${disp(sh,false)}`:""}</span></div>
+      <div class="rt"><div class="a" style="color:${d>=0?'var(--in)':'var(--neg)'}">${d>=0?"+":"−"}${disp(Math.abs(d))}</div><div class="b">tabungan ${r.sr.toFixed(0)}%</div></div></div>`;}).join("")}
   </div>
   <div class="panel">
     <div class="ph"><h2>Pengeluaran per kategori</h2><span class="lbl">${keys.length} bln</span></div>
