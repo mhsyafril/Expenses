@@ -1817,7 +1817,11 @@ function closeOv(){document.getElementById("ov").classList.remove("show");editId
 document.getElementById("ov").addEventListener("click",e=>{if(e.target.id==="ov")closeOv();});
 function shiftM(d){const[y,m]=S.cur.split("-").map(Number);const dt=new Date(y,m-1+d,1);S.cur=MK(dt.getFullYear(),dt.getMonth()+1);if(!S.months[S.cur])S.months[S.cur]={start:0,tx:[]};render();}
 function newMonth(){const[y,m]=S.cur.split("-").map(Number);const dt=new Date(y,m,1);const k=MK(dt.getFullYear(),dt.getMonth()+1);if(!S.months[k])S.months[k]={start:calc().bal,tx:[]};S.cur=k;persist();render();toast("Bulan baru: "+monthLabel(k));}
-function upAcc(id,k,v){const a=S.accounts.find(x=>x.id===id);if(!a)return;a[k]=k==="amount"?(parseFloat(v)||0):v;persist();if(k==="amount"||k==="ccy")render();}
+function upAcc(id,k,v){const a=S.accounts.find(x=>x.id===id);if(!a)return;
+  if(k==="amount"&&a.parent){ /* sub-akun: selisih diambil dari / dikembalikan ke Dana harian induk, total induk tetap */
+    const p=S.accounts.find(x=>x.id===a.parent), nv=parseFloat(v)||0, d=nv-(Number(a.amount)||0);
+    if(p) p.amount=(Number(p.amount)||0)-d; a.amount=nv; persist(); render(); return; }
+  a[k]=k==="amount"?(parseFloat(v)||0):v;persist();if(k==="amount"||k==="ccy")render();}
 function addAcc(){S.accounts.push({id:u(),name:"New",app:"",ccy:"JPY",amount:0});persist();render();}
 function rmAcc(id){if(!confirm("Hapus akun ini?"))return;S.accounts=S.accounts.filter(x=>x.id!==id);persist();render();}
 function snapNow(){const n=nw();const mth=new Date().toISOString().slice(0,7);const r={month:mth,net:Math.round(n.net),stocks:Math.round(n.stocks),cash:Math.round(n.cash),debt:Math.round(n.debt)};
