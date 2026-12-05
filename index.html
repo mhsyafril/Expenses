@@ -413,11 +413,11 @@ function startApp(){
 }
 
 /* ===== APP CONSTANTS & DEFAULTS ===== */
-const OUT_CATS=["Groceries","Eating-Out","Shopping","Sewa","Utilities","Langganan","Transport","Travel","Pendidikan","Kirim uang","Saham","Other","Penyesuaian"];
-const IN_CATS=["Income","Kiriman","Saham","Other","Penyesuaian"];
+const OUT_CATS=["Groceries","Eating-Out","Shopping","Sewa","Utilities","Langganan","Transport","Travel","Pendidikan","Kirim uang","Saham","Other","Reimburse","Penyesuaian"];
+const IN_CATS=["Income","Kiriman","Saham","Other","Reimburse","Penyesuaian"];
 const TF_CATS=["Transfer"];
 const FIXED_CATS=["Sewa","Utilities","Langganan"]; // pengeluaran tetap
-const COL={"Groceries":"#1F5C56","Eating-Out":"#B5613A","Shopping":"#7C5BAE","Sewa":"#5B4A3A","Utilities":"#C7913B","Langganan":"#A0527A","Transport":"#3F7DB0","Travel":"#2F8F8A","Pendidikan":"#6B7F2A","Kirim uang":"#D08A57","Saham":"#28506F","Other":"#8A8569","Penyesuaian":"#B9B29A","Income":"#2E7D5B","Kiriman":"#5FA37F","Transfer":"#3F7DB0"};
+const COL={"Groceries":"#1F5C56","Eating-Out":"#B5613A","Shopping":"#7C5BAE","Sewa":"#5B4A3A","Utilities":"#C7913B","Langganan":"#A0527A","Transport":"#3F7DB0","Travel":"#2F8F8A","Pendidikan":"#6B7F2A","Kirim uang":"#D08A57","Saham":"#28506F","Other":"#8A8569","Penyesuaian":"#B9B29A","Reimburse":"#7A8FA6","Income":"#2E7D5B","Kiriman":"#5FA37F","Transfer":"#3F7DB0"};
 const QUICK=[
   // === 1. GROCERIES ===
   {l:"Gyomu", d:"Gyomu Super", c:"Groceries", dir:"out"},
@@ -523,13 +523,16 @@ const daysIn=k=>{const[y,m]=k.split("-").map(Number);return new Date(y,m,0).getD
 function elapsed(k){const n=new Date(),c=MK(n.getFullYear(),n.getMonth()+1);return k===c?n.getDate():(k>c?1:daysIn(k));}
 function MO(k){k=k||S.cur;if(!S.months[k])S.months[k]={start:0,tx:[]};return S.months[k];}
 function ord(k){return MO(k).tx.slice().sort((a,b)=>a.date<b.date?-1:a.date>b.date?1:0);}
-function calc(k){const m=MO(k);let bal=m.start||0,inT=0,outT=0;const cats={},inCats={};
+/* Reimburse: talangan (keluar) dan pengembaliannya (masuk). Keduanya tidak dihitung sebagai
+   pemasukan/pengeluaran (seperti penyesuaian), tapi dicatat terpisah di reimbOut/reimbIn. */
+function calc(k){const m=MO(k);let bal=m.start||0,inT=0,outT=0,reimbIn=0,reimbOut=0;const cats={},inCats={};
   ord(k).forEach(t=>{
-    if(t.dir==="in"){bal+=t.amt;if(!isAdj(t)){inT+=t.amt;inCats[t.cat]=(inCats[t.cat]||0)+t.amt;}}
-    else if(t.dir==="out"){bal-=t.amt;if(!isAdj(t)){outT+=t.amt;cats[t.cat]=(cats[t.cat]||0)+t.amt;}}
+    if(t.dir==="in"){bal+=t.amt;if(t.cat==="Reimburse")reimbIn+=t.amt;else if(!isAdj(t)){inT+=t.amt;inCats[t.cat]=(inCats[t.cat]||0)+t.amt;}}
+    else if(t.dir==="out"){bal-=t.amt;if(t.cat==="Reimburse")reimbOut+=t.amt;else if(!isAdj(t)){outT+=t.amt;cats[t.cat]=(cats[t.cat]||0)+t.amt;}}
     t._bal=bal;
   });
-  return {bal,inT,outT,cats,inCats};}
+  const catSum=Object.values(cats).reduce((a,b)=>a+b,0);
+  return {bal,inT,outT,cats,inCats,catSum,reimbIn,reimbOut};}
 const toJ=(a,c)=>c==="JPY"?a:a/(S.kurs||1);
 function holdVal(h){return (Number(h.lots)||0)*100*(Number(h.last)||0);} 
 function holdJ(h){return holdVal(h)/(S.kurs||1);}
@@ -1160,7 +1163,7 @@ function bindHomeSwipe(){
 function openCatList(month,cat,dir){
   dir=dir||"out"; const isIn=dir==="in";
   // cat "*" = semua kategori (untuk ketuk total Pemasukan); penyesuaian tidak ikut dihitung
-  const L=MO(month).tx.filter(t=>t.dir===dir&&(cat==="*"?!isAdj(t):t.cat===cat)).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0);
+  const L=MO(month).tx.filter(t=>t.dir===dir&&(cat==="*"?(!isAdj(t)&&t.cat!=="Reimburse"):t.cat===cat)).sort((a,b)=>a.date<b.date?1:a.date>b.date?-1:0);
   const tot=L.reduce((s,t)=>s+t.amt,0);
   const grp={}; L.forEach(t=>{const k=(t.desc||"—").trim(); (grp[k]=grp[k]||{n:0,v:0}); grp[k].n++; grp[k].v+=t.amt;});
   const top=Object.entries(grp).sort((a,b)=>b[1].v-a[1].v).slice(0,3);
@@ -1226,20 +1229,22 @@ function viewHome(){
         <div onclick="openCatList('${hm}','*','out')" style="cursor:pointer"><div class="lbl">Pengeluaran ›</div><div class="mono" style="font-weight:600;font-size:16px;color:var(--out);margin-top:4px">−${disp(c.outT,false)}</div></div>
         <div><div class="lbl">Selisih</div><div class="mono" style="font-weight:700;font-size:16px;color:${c.inT-c.outT>=0?'var(--in)':'var(--neg)'};margin-top:4px">${c.inT-c.outT>=0?'+':'−'}${disp(Math.abs(c.inT-c.outT),false)}</div></div>
       </div>
-      <div style="text-align:center;font-size:11px;color:var(--faint);font-family:'Spline Sans Mono';margin-top:6px">${S.viewCcy==='IDR'?'dalam Rupiah':'dalam Yen'} · transfer antarakun & penyesuaian tidak dihitung</div>
+      <div style="text-align:center;font-size:11px;color:var(--faint);font-family:'Spline Sans Mono';margin-top:6px">${S.viewCcy==='IDR'?'dalam Rupiah':'dalam Yen'} · transfer antarakun, penyesuaian & reimburse tidak dihitung</div>
       <div style="height:8px;background:var(--card2);border-radius:4px;overflow:hidden;margin:12px 0;display:flex">
-        ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>`<div style="height:100%;width:${(c.cats[k]/c.outT*100)}%;background:${COL[k]||'#8A8569'}"></div>`).join('') : '<div style="width:100%;background:var(--line)"></div>'}
+        ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>`<div style="height:100%;width:${(c.cats[k]/(c.catSum||1)*100)}%;background:${COL[k]||'#8A8569'}"></div>`).join('') : '<div style="width:100%;background:var(--line)"></div>'}
       </div>
       <div style="margin-top:12px">
         ${Object.keys(c.cats).length ? Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>`
           <div onclick="openCatList('${hm}','${k}')" style="display:flex;justify-content:space-between;padding:7px 0;font-size:13px;align-items:center;cursor:pointer;border-bottom:1px dashed var(--line)">
             <div style="display:flex;align-items:center;gap:8px">
               <span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${COL[k]||'#8A8569'}"></span>
-              ${k} <span style="color:var(--faint);font-size:11px">${(c.cats[k]/c.outT*100).toFixed(0)}%</span>
+              ${k} <span style="color:var(--faint);font-size:11px">${(c.cats[k]/(c.catSum||1)*100).toFixed(0)}%</span>
             </div>
             <span class="mono">${disp(c.cats[k], false)} <span style="color:var(--faint)">›</span></span>
           </div>
         `).join('') : '<div class="empty" style="padding:0">Belum ada pengeluaran bulan ini.</div>'}
+        ${c.reimbIn||c.reimbOut?`<div onclick="openCatList('${hm}','Reimburse','${c.reimbIn?'in':'out'}')" style="display:flex;justify-content:space-between;padding:7px 0;font-size:12px;color:var(--faint);cursor:pointer">
+          <span>↺ Reimburse: talangan ${disp(c.reimbOut,false)} · kembali ${disp(c.reimbIn,false)}</span><span>›</span></div>`:''}
       </div>
       <div style="margin-top:18px;padding-top:12px;border-top:1px solid var(--line)">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
@@ -1311,7 +1316,7 @@ function viewLedger(){
       <div class="io"><span class="i">▲ ${disp(c.inT,false)}</span><span class="o">▼ ${disp(c.outT,false)}</span></div></div>
     <div style="padding:2px 12px 14px">
       ${Object.keys(c.cats).length?Object.keys(c.cats).sort((a,b)=>c.cats[b]-c.cats[a]).map(k=>{
-        const v=c.cats[k],p=c.outT?v/c.outT*100:0;
+        const v=c.cats[k],p=c.catSum?v/c.catSum*100:0;
         return `<div onclick="openCatList('${S.cur}','${k}')" style="display:flex;align-items:center;gap:10px;padding:8px 4px;cursor:pointer">
           <span style="width:88px;font-size:12.5px;font-weight:500">${k}</span>
           <span style="flex:1;height:7px;background:var(--card2);border-radius:5px;overflow:hidden"><i style="display:block;height:100%;width:${p.toFixed(0)}%;background:${COL[k]||'#8A8569'}"></i></span>
