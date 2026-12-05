@@ -595,6 +595,9 @@ function cocokkan(id){
   a.amount=v; persist(); render();
   toast(`Selisih ${diff>0?"+":"−"}${fmtNative(abs,a.ccy)} dicatat sebagai penyesuaian`);
 }
+/* Tagihan kartu kredit yang dibayar dari akun induk (cc.payFrom === induk): disisihkan dari Dana harian */
+function ccReserve(pid){ return S.accounts.filter(c=>c.payFrom===pid&&(Number(c.amount)||0)<0).reduce((x,c)=>x+(-(Number(c.amount)||0)),0); }
+function ccNames(pid){ return S.accounts.filter(c=>c.payFrom===pid&&(Number(c.amount)||0)<0).map(c=>c.name).join(", "); }
 /* ===== Akun bersusun: sub-akun (a.parent) tampil di bawah akun induk, induk = "Dana harian", lalu total ===== */
 function accCard(a,label,sub){
   return `<div class="acc-card"${sub?' style="margin-left:14px;border-left:3px solid var(--teal)"':''}>
@@ -618,7 +621,14 @@ function accList(){
     return `<div style="margin-bottom:12px">
       <div class="lbl" style="margin:2px 0 6px">${esc(a.name)} · dibagi per pos</div>
       ${ch.map(c=>accCard(c,null,true)).join("")}
-      ${accCard(a,"Dana harian",true)}
+      ${ccReserve(a.id)?`<div class="acc-card" style="margin-left:14px;border-left:3px solid var(--teal);flex-direction:row;justify-content:space-between;align-items:center">
+        <span style="font-weight:600">Disisihkan bayar ${esc(ccNames(a.id))}<br><span style="font-size:11px;color:var(--faint);font-weight:400">otomatis = tagihan kartu</span></span>
+        <span class="mono" style="font-weight:600">${fmtNative(ccReserve(a.id),a.ccy)}</span></div>`:''}
+      <div class="acc-card" style="margin-left:14px;border-left:3px solid var(--teal)">
+        <div class="acc-row1"><span class="acc-name" style="cursor:default">Dana harian (bebas)</span><span style="font-size:12px;color:var(--faint);font-family:'Spline Sans Mono'">${a.ccy}</span></div>
+        <div class="acc-row2"><span style="font-size:12px;color:var(--faint);font-family:'Spline Sans Mono'">Saldo:</span>
+          <input class="acc-amt" type="number" inputmode="decimal" value="${(Number(a.amount)||0)-ccReserve(a.id)}" onchange="upAcc('${a.id}','amount',(parseFloat(this.value)||0)+ccReserve('${a.id}'))" placeholder="0"></div>
+      </div>
       <div class="acc-card" style="flex-direction:row;justify-content:space-between;align-items:center;background:var(--card2)">
         <span style="font-weight:700">Total ${esc(a.name)}</span>
         <span style="display:flex;gap:8px;align-items:center"><span class="mono" style="font-weight:700">${fmtNative(tot,a.ccy)}</span>
@@ -1246,6 +1256,29 @@ function render(){
 }
 function go(t){S.tab=t;persist();render();window.scrollTo(0,0);}
 
+/* ===== Home: rincian Cash (akun bersusun Yuchou + akun lain), dalam mata uang tampilan ===== */
+function cashBreakdown(){
+  const J=a=>toJ(Number(a.amount)||0,a.ccy);
+  const row=(l,v,st)=>`<div style="display:flex;justify-content:space-between;padding:5px 0;font-size:13px;${st||''}"><span>${l}</span><span class="mono">${v<0?'−':''}${disp(Math.abs(v))}</span></div>`;
+  let h="";
+  S.accounts.filter(a=>!a.parent||!accOf(a.parent)).forEach(a=>{
+    const ch=S.accounts.filter(c=>c.parent===a.id);
+    if(ch.length){
+      const tot=J(a)+ch.reduce((x,c)=>x+J(c),0);
+      h+=`<div style="border-bottom:1px solid var(--line);padding-bottom:6px;margin-bottom:6px">
+        ${ch.map(c=>row('&nbsp;&nbsp;'+esc(c.name),J(c),'color:var(--muted)')).join("")}
+        ${ccReserve(a.id)?row('&nbsp;&nbsp;Disisihkan bayar '+esc(ccNames(a.id)),toJ(ccReserve(a.id),a.ccy),'color:var(--muted)'):''}
+        ${row('&nbsp;&nbsp;Dana harian (bebas)',J(a)-toJ(ccReserve(a.id),a.ccy),'color:var(--muted)')}
+        ${row('Total '+esc(a.name),tot,'font-weight:700;border-top:1px dashed var(--line);padding-top:6px')}
+      </div>`;
+    } else {
+      h+=row(esc(a.name)+(a.payFrom&&accOf(a.payFrom)&&(Number(a.amount)||0)<0?` <span style="color:var(--faint);font-size:11px">tagihan, sudah disisihkan di ${esc(accOf(a.payFrom).name)}</span>`:'')+(a.ccy!=='JPY'&&S.viewCcy!=='IDR'?` <span style="color:var(--faint);font-size:11px">${fmtNative(Number(a.amount)||0,a.ccy)}</span>`:''),J(a),J(a)<0?'color:var(--neg)':'');
+    }
+  });
+  const n=nw();
+  return `<div class="panel"><div class="ph"><h2>Rincian Cash</h2><span class="lbl">kas ${disp(n.cash)} · utang ${disp(n.debt)}</span></div>
+    <div style="padding:10px 15px 12px">${h}</div></div>`;
+}
 function viewHome(){
   const hm=homeMonth(), n=nw(),c=calc(hm),snap=S.snapshots.map(s=>s.net);
   const conc=n.assets?n.stocks/n.assets*100:0;
@@ -1321,6 +1354,7 @@ function viewHome(){
     <div class="card"><div class="k">Investments</div><div class="v">${disp(n.stocks)}</div><div class="s">${conc.toFixed(0)}% of assets</div></div>
     <div class="card"><div class="k">Cash</div><div class="v">${disp(n.cash)}</div><div class="s">across accounts</div></div>
   </div>
+  ${cashBreakdown()}
 
   <div class="panel">
     <div class="ph"><h2>💵 Saldo Tersedia</h2><span class="lbl">Uang Tunai & Rekening</span></div>
